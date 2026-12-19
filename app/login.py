@@ -24,7 +24,7 @@ from xianyu_core.auth import QRLogin, QRStatus
 from xianyu_core.clock import beijing_time
 from xianyu_core.constants import KEEP_LOGIN_COOKIES
 from xianyu_core.credential import Credential
-from xianyu_core.errors import QRLoginError, VerificationRequiredError
+from xianyu_core.errors import InvalidInput, QRLoginError, VerificationRequiredError
 from xianyu_core.renew import KeepLoginSettings
 
 log = logging.getLogger(__name__)
@@ -187,9 +187,9 @@ def parse_cookie_header(text: str) -> Credential:
     credential = Credential.from_cookie_header(text)
     missing = [name for name in IMPORT_REQUIRED_COOKIES if not credential.cookies.get(name)]
     if missing:
-        raise ValueError(f"cookie 里没有 {'、'.join(missing)}，要复制整个 Cookie 请求头")
+        raise InvalidInput(f"cookie 里没有 {'、'.join(missing)}，要复制整个 Cookie 请求头")
     if credential.unb and not credential.unb.isdigit():
-        raise ValueError("cookie 里的 unb 不是账号 ID，复制的可能不是闲鱼的 cookie")
+        raise InvalidInput("cookie 里的 unb 不是账号 ID，复制的可能不是闲鱼的 cookie")
     return credential
 
 

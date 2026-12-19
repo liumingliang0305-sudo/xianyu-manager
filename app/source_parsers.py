@@ -34,12 +34,13 @@ from app.webpage import (
     text_content,
     with_fragment,
 )
+from xianyu_core.errors import InvalidInput
 
 MAX_CONTENT = 50000
 MAX_IMAGES = 100
 
 
-class PageMismatchError(ValueError):
+class PageMismatchError(InvalidInput):
     """选的方案在这个网页上找不到它要的数据。"""
 
     def __init__(self, what: str):
@@ -95,9 +96,9 @@ def finish(parsed: Parsed) -> Parsed:
     if not parsed.title:
         parsed.title = parsed.content.split("\n", 1)[0][:100]
     if not parsed.title or (not parsed.content and not parsed.images):
-        raise ValueError("没有提取到正文或图片；这个链接可能需要登录，或不支持直接提取")
+        raise InvalidInput("没有提取到正文或图片；这个链接可能需要登录，或不支持直接提取")
     if len(parsed.content) > MAX_CONTENT:
-        raise ValueError(f"正文超过 {MAX_CONTENT} 字，暂时无法保存")
+        raise InvalidInput(f"正文超过 {MAX_CONTENT} 字，暂时无法保存")
     return parsed
 
 
@@ -298,7 +299,7 @@ class XiumiScheme(Scheme):
         try:
             show = json.loads(data.text())
         except ValueError as exc:
-            raise ValueError("秀米作品数据读不出来，请稍后重试") from exc
+            raise InvalidInput("秀米作品数据读不出来，请稍后重试") from exc
         if not isinstance(show, dict):
             raise PageMismatchError("秀米作品数据的格式认不出")
         return await asyncio.to_thread(parse_xiumi, info, show, url)
@@ -389,10 +390,10 @@ async def ziwoyou_api(
     try:
         body = json.loads(response.text())
     except ValueError as exc:
-        raise ValueError("自我游商城接口返回的数据读不出来，请稍后重试") from exc
+        raise InvalidInput("自我游商城接口返回的数据读不出来，请稍后重试") from exc
     if not isinstance(body, dict) or body.get("state") != 1:
         message = body.get("msg") if isinstance(body, dict) else ""
-        raise ValueError(f"自我游商城接口没有返回数据：{message or '未知原因'}")
+        raise InvalidInput(f"自我游商城接口没有返回数据：{message or '未知原因'}")
     return body.get("data"), response.headers
 
 
@@ -455,12 +456,12 @@ class ZiwoyouScheme(Scheme):
         )
         token = headers.get("authtoken")
         if not token:
-            raise ValueError("自我游商城没有发放访客令牌，请稍后重试")
+            raise InvalidInput("自我游商城没有发放访客令牌，请稍后重试")
         auth = {**ZIWOYOU_HEADERS, "authtoken": token}
         base = "/product/common"
         detail, _ = await ziwoyou_api(client, f"{base}/prodDetail/{product_id}", auth)
         if not isinstance(detail, dict):
-            raise ValueError("自我游商城里找不到这个商品，可能已经下架")
+            raise InvalidInput("自我游商城里找不到这个商品，可能已经下架")
         content, _ = await ziwoyou_api(client, f"{base}/product/content/{product_id}", auth)
         notes, _ = await ziwoyou_api(client, f"{base}/product/desc/{product_id}", auth)
         return await asyncio.to_thread(
@@ -666,7 +667,7 @@ async def parse(client: httpx.AsyncClient, detection: Detection, parser: str | N
     """parser 为空时用识别出的方案；手动选的方案取不到数据就报错，不悄悄换。"""
     parser = parser or detection.parser
     if parser not in BY_ID:
-        raise ValueError("没有这个解析方案")
+        raise InvalidInput("没有这个解析方案")
     parsed = await BY_ID[parser].parse(client, detection.url, detection.html)
     parsed.parser = parser
     return parsed

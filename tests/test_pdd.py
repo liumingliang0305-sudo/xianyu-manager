@@ -141,7 +141,16 @@ class FakeCdn:
         if url in self.broken:
             return httpx.Response(404)
         color = self._colors.setdefault(url, (len(self._colors) * 7 % 256, 80, 160))
-        return httpx.Response(200, content=png(color=color, size=(120, 120)))
+        return httpx.Response(
+            200, headers={"content-type": "image/png"}, content=png(color=color, size=(120, 120))
+        )
+
+
+@pytest.fixture(autouse=True)
+def public_cdn_dns(monkeypatch):
+    monkeypatch.setattr(
+        "app.webpage.getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))]
+    )
 
 
 @pytest.fixture
@@ -378,6 +387,8 @@ def test_goods_belong_to_the_importing_user(client, plugin, database_url):
     assert len(client.get("/api/pdd/goods").json()["goods"]) == 1
     # 账号转给了别人，别人挑图建草稿也找不到这个货源
     shas = [img["sha"] for img in client.get(f"/api/pdd/goods/{GOODS_ID}").json()["images"]]
+    body = {"kind": "bug", "title": "截图", "content": "附件", "images": shas[:1]}
+    assert client.post("/api/feedback", json=body, headers=other).status_code == 400
     add_user(database_url, username="other", accounts=[UNB])
     resp = client.post(
         f"/api/accounts/{UNB}/pdd/{GOODS_ID}/draft", json={"images": shas[:1]}, headers=other
@@ -390,3 +401,46 @@ def test_missing_goods_is_404(client):
     assert resp.status_code == 404
     assert resp.json()["code"] == "pdd_goods_not_found"
     assert client.post(f"/api/accounts/{UNB}/pdd/123/draft").status_code == 404
+
+
+def test_delete_waits_for_active_download(database, database_url, tmp_path):
+    import asyncio
+
+    from app.images import ImageStore
+    from app.pdd import PddService
+
+    user_id = add_user(database_url)
+    store = ImageStore(tmp_path / "images")
+
+    async def run():
+        downloading = asyncio.Event()
+        release = asyncio.Event()
+        cdn = FakeCdn()
+
+        async def respond(request):
+            downloading.set()
+            await release.wait()
+            return cdn(request)
+
+        service = PddService(database, store, transport=httpx.MockTransport(respond))
+        ingest = asyncio.create_task(service.ingest(user_id, payload()))
+        await asyncio.wait_for(downloading.wait(), 3)
+        delete = asyncio.create_task(service.delete(user_id, GOODS_ID))
+        await asyncio.sleep(0)
+        try:
+            assert not delete.done()
+        finally:
+            release.set()
+            await asyncio.gather(ingest, delete)
+        assert service.list(user_id) == []
+        assert list(store.root.iterdir()) == []
+
+    asyncio.run(run())
+
+
+def test_pdd_images_obey_download_limit(client, plugin, monkeypatch):
+    monkeypatch.setattr("app.pdd.MAX_BYTES", 12)
+    result = client.post("/api/pdd/goods", json=payload(), headers=plugin)
+    assert result.status_code == 200
+    assert result.json()["saved"] == 0
+    assert result.json()["total"] > 0

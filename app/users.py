@@ -21,6 +21,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 
 from app.db import Database, Row
+from xianyu_core.errors import InvalidInput
 
 # 刷新令牌多久没用就过期（每用一次往后顺延），和最长能用多久（到了要重新输密码）
 REFRESH_IDLE = 7 * 24 * 3600.0
@@ -60,13 +61,13 @@ def normalize_username(text: str) -> str:
     """用户名不分大小写：2～32 个字母、数字、汉字或 _ . -"""
     name = text.strip().lower()
     if not _USERNAME.fullmatch(name):
-        raise ValueError("用户名要 2～32 个字，只能用字母、数字、汉字和 _ . -")
+        raise InvalidInput("用户名要 2～32 个字，只能用字母、数字、汉字和 _ . -")
     return name
 
 
 def check_password_rule(password: str) -> None:
     if not MIN_PASSWORD <= len(password) <= MAX_PASSWORD:
-        raise ValueError(f"密码要 {MIN_PASSWORD}～{MAX_PASSWORD} 位")
+        raise InvalidInput(f"密码要 {MIN_PASSWORD}～{MAX_PASSWORD} 位")
 
 
 def _digest(token: str) -> str:
@@ -96,7 +97,7 @@ class Users:
         name = normalize_username(username)
         check_password_rule(password)
         if self.find(name):
-            raise ValueError(f"用户 {name} 已经有了")
+            raise InvalidInput(f"用户 {name} 已经有了")
         password_hash = await asyncio.to_thread(_hasher.hash, password)
         row = self._db.execute(
             "INSERT INTO users (username, password_hash, is_admin, created_at)"

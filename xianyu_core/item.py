@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from xianyu_core.errors import InvalidInput
 from xianyu_core.mtop import MtopClient
 
 LIST_API = "mtop.idle.web.xyh.item.list"
@@ -54,9 +55,9 @@ def yuan_to_cent(value: str | int | float | Decimal) -> int:
     try:
         cents = Decimal(str(value).strip()) * 100
     except InvalidOperation as exc:
-        raise ValueError(f"不是合法的金额：{value!r}") from exc
+        raise InvalidInput(f"不是合法的金额：{value!r}") from exc
     if cents != cents.to_integral_value():
-        raise ValueError(f"金额最多两位小数：{value!r}")
+        raise InvalidInput(f"金额最多两位小数：{value!r}")
     return int(cents)
 
 
@@ -274,14 +275,14 @@ def build_edit_payload(
       只是字段更多。
     """
     if detail.get("itemSkuList"):
-        raise ValueError("多规格商品网页端不支持编辑，请在闲鱼 App 里改")
+        raise InvalidInput("多规格商品网页端不支持编辑，请在闲鱼 App 里改")
     for name, value in (("price_cent", price_cent), ("orig_price_cent", orig_price_cent)):
         if value is not None and value < 0:
-            raise ValueError(f"{name} 不能是负数")
+            raise InvalidInput(f"{name} 不能是负数")
     if price_cent is not None and price_cent == 0:
-        raise ValueError("售价不能是 0")
+        raise InvalidInput("售价不能是 0")
     if desc is not None and not desc.strip():
-        raise ValueError("描述不能为空")
+        raise InvalidInput("描述不能为空")
 
     price = detail.get("itemPriceDTO") or {}
     text = detail.get("itemTextDTO") or {}

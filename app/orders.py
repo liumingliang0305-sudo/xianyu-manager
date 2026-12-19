@@ -30,7 +30,7 @@ import httpx
 from app.accounts import Accounts
 from app.db import Database, Row
 from app.items import check_price_change
-from xianyu_core.errors import MtopError, XianyuError
+from xianyu_core.errors import InvalidInput, MtopError, XianyuError
 from xianyu_core.order import (
     BOUGHT,
     CLOSED,
@@ -119,7 +119,9 @@ def parse_order_id(text: str) -> str:
     """用户粘贴的订单号或订单链接 → 订单号。"""
     match = _ORDER_ID.search(text.replace(" ", ""))
     if not match:
-        raise ValueError("没找到订单号。在闲鱼 App「我卖出的」「我买到的」里点进订单，复制订单编号")
+        raise InvalidInput(
+            "没找到订单号。在闲鱼 App「我卖出的」「我买到的」里点进订单，复制订单编号"
+        )
     return match.group(1)
 
 
@@ -154,7 +156,7 @@ class OrderService:
         （平台返回无权限），改成逐个刷新本地还没结束的卖出订单。
         """
         if side not in (SOLD, BOUGHT):
-            raise ValueError(f"不认识的订单类型：{side}")
+            raise InvalidInput(f"不认识的订单类型：{side}")
         async with self._accounts.mtop(account_id) as mtop:
             api = OrderApi(mtop)
             pages = {"interval": self._interval, "max_pages": max_pages}
@@ -216,7 +218,7 @@ class OrderService:
         async with self._accounts.mtop(account_id) as mtop:
             detail = await OrderApi(mtop).detail(order_id)
         if not detail.title and not detail.status_title:
-            raise ValueError(f"查不到订单 {order_id}，确认订单号没抄错")
+            raise InvalidInput(f"查不到订单 {order_id}，确认订单号没抄错")
         with self._db.transaction():
             before = self._save_detail(account_id, detail, time.time())
         record = self.get(account_id, order_id)
@@ -309,15 +311,15 @@ class OrderService:
             api = OrderApi(mtop)
             fields = await api.price_fields(order_id)
             if not fields:
-                raise ValueError("这个订单现在不能改价，只有待付款的订单可以")
+                raise InvalidInput("这个订单现在不能改价，只有待付款的订单可以")
             unknown = set(fees) - {f.key for f in fields}
             if unknown:
-                raise ValueError(f"没有这些价格项：{', '.join(sorted(unknown))}")
+                raise InvalidInput(f"没有这些价格项：{', '.join(sorted(unknown))}")
             new = _fill(fields, fees)
             old_total = sum(f.price_cent or 0 for f in fields)
             new_total = sum(new.values())
             if new_total <= 0:
-                raise ValueError("订单总价必须大于 0")
+                raise InvalidInput("订单总价必须大于 0")
             if not force:
                 check_price_change(old_total, new_total, self._max_change)
             change = {
@@ -603,8 +605,8 @@ def _fill(fields: list[PriceField], fees: dict[str, int]) -> dict[str, int]:
     for f in fields:
         value = fees.get(f.key, f.price_cent)
         if value is None:
-            raise ValueError(f"「{f.name}」没有当前值，请一起填上")
+            raise InvalidInput(f"「{f.name}」没有当前值，请一起填上")
         if value < 0:
-            raise ValueError(f"「{f.name}」不能是负数")
+            raise InvalidInput(f"「{f.name}」不能是负数")
         new[f.key] = value
     return new

@@ -398,3 +398,38 @@ feedback = Table(
     CheckConstraint("char_length(content) BETWEEN 1 AND 5000", name="feedback_content_length"),
     Index("feedback_user", "user_id", "id"),
 )
+
+
+feedback_uploads = Table(
+    "feedback_uploads",
+    metadata,
+    Column("sha", Text, primary_key=True),
+    Column("user_id", BigInteger, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    Column("created_at", Double, nullable=False),
+    Column("pending", Boolean, nullable=False, server_default=text("true")),
+    Index("feedback_uploads_created", "created_at"),
+)
+drafts.append_constraint(
+    Index(
+        "drafts_image_shas",
+        text("jsonb_path_query_array(images::jsonb, '$[*].sha')"),
+        postgresql_using="gin",
+    )
+)
+pdd_goods.append_constraint(
+    Index(
+        "pdd_goods_image_shas",
+        text("jsonb_path_query_array(data::jsonb, '$.**.sha')"),
+        postgresql_using="gin",
+    )
+)
+third_party_sources.append_constraint(
+    Index(
+        "third_party_sources_image_shas",
+        text("jsonb_path_query_array(images::jsonb, '$[*].sha')"),
+        postgresql_using="gin",
+    )
+)
+feedback.append_constraint(
+    Index("feedback_image_shas", text("(images::jsonb)"), postgresql_using="gin")
+)

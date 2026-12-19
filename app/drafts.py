@@ -36,6 +36,7 @@ import json
 import logging
 import time
 from collections.abc import Iterable, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from typing import Any, Protocol
 
@@ -44,9 +45,16 @@ import httpx
 from app import wordcheck
 from app.accounts import Accounts
 from app.db import Database, Row
-from app.images import ImageStore, drop_unused
+from app.images import (
+    ImageStore,
+    StoredImage,
+    drop_unused,
+    image_transaction,
+    publish_images,
+    stage_images,
+)
 from app.items import ONLINE, WEB_UNSUPPORTED, ItemService
-from xianyu_core.errors import MtopError, WebUnsupportedError, XianyuError
+from xianyu_core.errors import InvalidInput, MtopError, WebUnsupportedError, XianyuError
 from xianyu_core.item import (
     ItemApi,
     ItemCard,
@@ -128,17 +136,17 @@ def pick_images[T: SavedImage](images: Iterable[T], shas: Sequence[str]) -> list
     不合要求抛 ValueError（接口返回 400）。
     """
     if not shas:
-        raise ValueError("至少选一张图片")
+        raise InvalidInput("至少选一张图片")
     if len(shas) > MAX_IMAGES:
-        raise ValueError(f"最多选 {MAX_IMAGES} 张图片")
+        raise InvalidInput(f"最多选 {MAX_IMAGES} 张图片")
     if len(set(shas)) != len(shas):
-        raise ValueError("同一张图片选了两次")
+        raise InvalidInput("同一张图片选了两次")
     saved: dict[str, T] = {}
     for img in images:
         if img.sha:
             saved.setdefault(img.sha, img)
     if any(sha not in saved for sha in shas):
-        raise ValueError("选的图片不在这个货源里，或者还没下载下来，刷新一下再选")
+        raise InvalidInput("选的图片不在这个货源里，或者还没下载下来，刷新一下再选")
     return [saved[sha] for sha in shas]
 
 
@@ -319,26 +327,29 @@ class DraftService:
         """
         images = images or []
         if len(images) > MAX_IMAGES:
-            raise ValueError(f"最多 {MAX_IMAGES} 张图片")
-        last = self._db.execute(
-            "SELECT address FROM drafts WHERE account_id = %s AND address IS NOT NULL"
-            " AND edit_item_id IS NULL ORDER BY updated_at DESC LIMIT 1",
-            (account_id,),
-        ).fetchone()
-        now = time.time()
-        row = self._db.execute(
-            "INSERT INTO drafts (account_id, description, images, address, pdd_goods_id,"
-            " created_at, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *",
-            (
-                account_id,
-                _description(description),
-                _images_json(images),
-                last["address"] if last else None,
-                pdd_goods_id,
-                now,
-                now,
-            ),
-        ).fetchone()
+            raise InvalidInput(f"最多 {MAX_IMAGES} 张图片")
+        with image_transaction(self._db) if images else nullcontext():
+            if any(not self._images.path(img.sha).is_file() for img in images):
+                raise InvalidInput("选的图片已经删除，刷新一下再选")
+            last = self._db.execute(
+                "SELECT address FROM drafts WHERE account_id = %s AND address IS NOT NULL"
+                " AND edit_item_id IS NULL ORDER BY updated_at DESC LIMIT 1",
+                (account_id,),
+            ).fetchone()
+            now = time.time()
+            row = self._db.execute(
+                "INSERT INTO drafts (account_id, description, images, address, pdd_goods_id,"
+                " created_at, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *",
+                (
+                    account_id,
+                    _description(description),
+                    _images_json(images),
+                    last["address"] if last else None,
+                    pdd_goods_id,
+                    now,
+                    now,
+                ),
+            ).fetchone()
         return Draft.from_row(row)
 
     def update(
@@ -358,17 +369,17 @@ class DraftService:
         """保存页面上的表单（整个提交）。`image_order` 是图片的新顺序，图片本身另外加删。"""
         draft = self._editable(account_id, draft_id)
         if post_mode not in POST_MODES and not (post_mode == KEEP_POST and draft.can_keep_post()):
-            raise ValueError(f"不认识的邮费方式：{post_mode}")
+            raise InvalidInput(f"不认识的邮费方式：{post_mode}")
         for name, value in (
             ("售价", price_cent),
             ("原价", orig_price_cent),
             ("邮费", post_price_cent),
         ):
             if value is not None and value < 0:
-                raise ValueError(f"{name}不能是负数")
+                raise InvalidInput(f"{name}不能是负数")
         by_sha = {img.sha: img for img in draft.images}
         if sorted(image_order) != sorted(by_sha):
-            raise ValueError("图片和草稿里的对不上，刷新页面再试")
+            raise InvalidInput("图片和草稿里的对不上，刷新页面再试")
         images = [by_sha[sha] for sha in image_order]
         self._db.execute(
             "UPDATE drafts SET description = %s, price_cent = %s, orig_price_cent = %s,"
@@ -398,13 +409,29 @@ class DraftService:
         )
         return self.get(account_id, draft_id)
 
+    async def upload_image(self, account_id: str, draft_id: int, data: bytes) -> Draft:
+        self._editable(account_id, draft_id)
+        with stage_images(self._images) as staged:
+            stored = await staged.save_async(data)
+            with image_transaction(self._db):
+                draft = self._attach_image(account_id, draft_id, stored)
+                publish_images(staged, self._images)
+                return draft
+
     def add_image(self, account_id: str, draft_id: int, data: bytes) -> Draft:
+        with stage_images(self._images) as staged:
+            stored = staged.save(data)
+            with image_transaction(self._db):
+                draft = self._attach_image(account_id, draft_id, stored)
+                publish_images(staged, self._images)
+                return draft
+
+    def _attach_image(self, account_id: str, draft_id: int, stored: StoredImage) -> Draft:
         draft = self._editable(account_id, draft_id)
         if len(draft.images) >= MAX_IMAGES:
-            raise ValueError(f"最多 {MAX_IMAGES} 张图片")
-        stored = self._images.save(data)
+            raise InvalidInput(f"最多 {MAX_IMAGES} 张图片")
         if any(img.sha == stored.sha for img in draft.images):
-            raise ValueError("这张图片已经加过了")
+            raise InvalidInput("这张图片已经加过了")
         images = [*draft.images, DraftImage(stored.sha, stored.width, stored.height)]
         self._save_images(draft_id, images)
         return self.get(account_id, draft_id)
@@ -445,7 +472,7 @@ class DraftService:
         """
         draft = self._editable(account_id, draft_id)
         if not draft.description.strip():
-            raise ValueError("先写描述再推荐分类")
+            raise InvalidInput("先写描述再推荐分类")
         return await self._recommend(draft, draft.cards)
 
     async def choose(
@@ -506,7 +533,7 @@ class DraftService:
         async with self._accounts.mtop(account_id) as mtop:
             detail = await ItemApi(mtop).edit_detail(item_id)
         if detail.get("itemSkuList"):
-            raise ValueError("多规格商品网页端不支持编辑，请在闲鱼 App 里改")
+            raise InvalidInput("多规格商品网页端不支持编辑，请在闲鱼 App 里改")
 
         for old in self._db.execute(
             "SELECT id FROM drafts WHERE account_id = %s AND edit_item_id = %s",
@@ -525,7 +552,7 @@ class DraftService:
         """
         record = self._items.get(account_id, item_id)
         if record and record.on_platform and record.status == ONLINE:
-            raise ValueError("这个商品还在卖，不用重新上架（App 里下架了的话先同步一次）")
+            raise InvalidInput("这个商品还在卖，不用重新上架（App 里下架了的话先同步一次）")
         row = self._db.execute(
             "SELECT * FROM drafts WHERE account_id = %s AND relist_item_id = %s AND item_id IS NULL"
             " ORDER BY id DESC LIMIT 1",
@@ -536,7 +563,7 @@ class DraftService:
         async with self._accounts.mtop(account_id) as mtop:
             detail = await ItemApi(mtop).edit_detail(item_id)
             if detail.get("itemSkuList"):
-                raise ValueError("多规格商品网页端发不了，请在闲鱼 App 里重新上架")
+                raise InvalidInput("多规格商品网页端发不了，请在闲鱼 App 里重新上架")
             unsupported = await _web_unsupported(PublishApi(mtop), detail)
         if unsupported:
             cards = "、".join(unsupported)
@@ -664,7 +691,7 @@ class DraftService:
         draft = self.get(account_id, draft_id)
         if draft.item_id:
             done = "这些改动已经提交到闲鱼了" if draft.edit_item_id else "这个草稿已经发布了"
-            raise ValueError(f"{done}，不能再改")
+            raise InvalidInput(f"{done}，不能再改")
         # 以前保存过的草稿也要清理，推荐分类、检查违禁词、发布都只使用清理后的描述。
         description = strip_emoji(draft.description)
         if description != draft.description:
@@ -706,7 +733,7 @@ class DraftService:
         origin = draft.origin or {}
         changed = _changed(origin, self._edit_payload(draft))
         if not changed:
-            raise ValueError("和闲鱼上的一样，没有要提交的改动")
+            raise InvalidInput("和闲鱼上的一样，没有要提交的改动")
         old_price = _int_or_none((origin.get("itemPriceDTO") or {}).get("priceInCent")) or 0
         detail: dict[str, Any] = {"draft_id": draft.id, "fields": changed}
         if "价格" in changed:
@@ -767,9 +794,9 @@ class DraftService:
     def _edit_payload(self, draft: Draft) -> dict[str, Any]:
         """编辑（重新上架）草稿 → edit 的请求体。还没传的图地址是空的，只用来检查和比较。"""
         if draft.price_cent is None:
-            raise ValueError("还没填售价")
+            raise InvalidInput("还没填售价")
         if not draft.address:
-            raise ValueError("还没选发货地")
+            raise InvalidInput("还没选发货地")
         check_listing(
             desc=draft.description,
             image_count=len(draft.images),
@@ -808,9 +835,9 @@ class DraftService:
     def _payload(self, draft: Draft, images: list[UploadedImage]) -> dict[str, Any]:
         check_desc(draft.description)
         if draft.price_cent is None:
-            raise ValueError("还没填售价")
+            raise InvalidInput("还没填售价")
         if not draft.address:
-            raise ValueError("还没选发货地")
+            raise InvalidInput("还没选发货地")
         return build_publish_payload(
             desc=draft.description,
             images=images,
@@ -922,7 +949,7 @@ def _description(text: str) -> str:
     """要存的描述：去掉 emoji。超过闲鱼的字数上限也存，只挡住长得离谱的。"""
     text = strip_emoji(text)
     if len(text) > MAX_DRAFT_DESC:
-        raise ValueError(f"描述最多存 {MAX_DRAFT_DESC} 字，闲鱼上最多 {MAX_DESC} 字")
+        raise InvalidInput(f"描述最多存 {MAX_DRAFT_DESC} 字，闲鱼上最多 {MAX_DESC} 字")
     return text
 
 
@@ -930,7 +957,7 @@ def _clean_address(address: dict[str, Any]) -> dict[str, Any]:
     """页面传回来的发货地只留 itemAddrDTO 的几项。"""
     missing = [key for key in ("city", "divisionId", "gps", "poiId") if not address.get(key)]
     if missing:
-        raise ValueError("发货地不完整，重新选一个")
+        raise InvalidInput("发货地不完整，重新选一个")
     return {key: address.get(key) for key in ADDRESS_KEYS}
 
 

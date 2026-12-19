@@ -44,7 +44,7 @@ from app.accounts import Accounts, LoginState
 from app.db import Database, Row
 from app.items import ItemService, SyncResult
 from app.orders import OrderService, OrderSyncResult
-from xianyu_core.errors import XianyuError
+from xianyu_core.errors import InvalidInput, XianyuError
 from xianyu_core.order import BOUGHT, SOLD
 
 log = logging.getLogger(__name__)
@@ -182,9 +182,9 @@ class AutoSync:
     ) -> JobStatus:
         """开关这种同步、改定时的间隔。改了间隔从上次跑完的时间重新算下次。"""
         if job not in JOBS:
-            raise ValueError(f"不认识的同步：{job}")
+            raise InvalidInput(f"不认识的同步：{job}")
         if interval is not None and interval not in INTERVAL_CHOICES:
-            raise ValueError("间隔只能选 1、3、6、12、24 小时")
+            raise InvalidInput("间隔只能选 1、3、6、12、24 小时")
         current = self.status(account_id, job)
         enabled = current.enabled if enabled is None else enabled
         next_run_at = current.next_run_at
@@ -209,7 +209,7 @@ class AutoSync:
     async def run(self, account_id: str, job: str, trigger: str) -> Any:
         """同步一次，拿账号的锁。结果记进 sync_jobs、推给页面；出错也记下，照样抛出。"""
         if job not in JOBS:
-            raise ValueError(f"不认识的同步：{job}")
+            raise InvalidInput(f"不认识的同步：{job}")
         self._mark(account_id, job)
         return await self._run_marked(account_id, job, trigger)
 

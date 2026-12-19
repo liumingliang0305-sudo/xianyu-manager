@@ -117,3 +117,7 @@ class CircuitOpenError(XianyuError):
         super().__init__(message, **kwargs)
         self.until = until
         self.reason = reason
+
+
+class InvalidInput(ValueError):
+    """可安全返回给客户端的业务校验错误。"""

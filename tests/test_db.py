@@ -68,3 +68,14 @@ def test_transaction_rolls_back_on_error(database):
         )
         raise RuntimeError
     assert database.execute("SELECT COUNT(*) AS n FROM items").fetchone()["n"] == 0
+
+
+def test_dropped_transaction_never_reconnects_midway(database):
+    with pytest.raises(psycopg.Error), database.transaction():
+        pid = database.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"]
+        with psycopg.connect(database.url, autocommit=True) as admin:
+            admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+        with pytest.raises(psycopg.Error):
+            database.execute("SELECT 1")
+        database.execute("SELECT 1")
+    assert database.execute("SELECT 1 AS one").fetchone() == {"one": 1}

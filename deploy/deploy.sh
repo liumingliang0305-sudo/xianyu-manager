@@ -48,7 +48,7 @@ if [[ ! "$REMOTE_STAGE" =~ ^/opt/xianyu-manager-release\.[[:alnum:]]+$ ]]; then
   exit 1
 fi
 echo "上传到 $HOST:$REMOTE_STAGE"
-rsync -az --no-owner --no-group \
+rsync -az --exclude /web/node_modules --no-owner --no-group \
   -e 'ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3' \
   "$TMP/" "$HOST:$REMOTE_STAGE/"
 

@@ -469,3 +469,55 @@ def test_delete_drops_screenshots_nobody_uses(make_client, tmp_path):
     assert client.delete(f"{URL}/{first['id']}").json() == {"ok": True}
     assert (tmp_path / "images" / f"{shared}.jpg").exists()  # 另一条还在用
     assert not (tmp_path / "images" / f"{own}.jpg").exists()
+
+
+def test_feedback_image_requires_own_upload(make_client):
+    alice = make_client("alice")
+    bob = make_client("bob")
+    sha = upload(alice, "red")
+    for submitted in (False, True):
+        if submitted:
+            own = alice.post(URL, json={**BODY, "images": [sha]}).json()
+            assert bob.get(f"{URL}/{own['id']}/images/{sha}").status_code == 404
+        assert bob.post(URL, json={**BODY, "images": [sha]}).status_code == 400
+    assert upload(bob, "red") == sha
+    assert bob.post(URL, json={**BODY, "images": [sha]}).status_code == 200
+
+
+def test_expired_upload_cleanup_preserves_other_users_and_existing_references(
+    make_client, database, tmp_path
+):
+    from app.images import ImageStore, expire_uploads
+
+    alice = make_client("alice")
+    bob = make_client("bob")
+    store = ImageStore(tmp_path / "images")
+    attached, shared, orphan = [upload(alice, color) for color in ("red", "green", "blue")]
+    alice.post(URL, json={**BODY, "images": [attached]})
+    database.execute("UPDATE feedback_uploads SET created_at=0")
+    assert upload(bob, "green") == shared
+    expire_uploads(database, store)
+    assert store.path(attached).exists() and store.path(shared).exists()
+    assert not store.path(orphan).exists()
+    assert alice.post(URL, json={**BODY, "images": [shared]}).status_code == 400
+    assert bob.post(URL, json={**BODY, "images": [shared]}).status_code == 200
+
+
+def test_collect_old_files_previews_then_removes_only_unowned_images(
+    make_client, database, tmp_path
+):
+    import os
+
+    from app.images import ImageStore, collect_old_files
+
+    store = ImageStore(tmp_path / "images")
+    client = make_client()
+    owned = upload(client, "green")
+    orphan = store.save(png("red")).sha
+    recent = store.save(png("blue")).sha
+    for sha in [owned, orphan]:
+        os.utime(store.path(sha), (1, 1))
+    for apply in [False, True]:
+        assert collect_old_files(database, store, apply=apply) == 1
+        assert store.path(orphan).exists() is (not apply)
+        assert store.path(owned).exists() and store.path(recent).exists()

@@ -154,6 +154,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--guard", type=Path, default=GUARD_PATH, help="熔断状态文件")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    gc = sub.add_parser("image-gc", help="检查升级前遗留的孤儿图片")
+    gc.add_argument("--images", type=Path, required=True, help="与所选数据库配套的图片目录")
+    gc.add_argument("--apply", action="store_true", help="删除超过一天且没有引用的图片")
+
     users = sub.add_parser("users", help="管理后台的用户").add_subparsers(
         dest="users_command", required=True
     )
@@ -179,6 +183,18 @@ def main(argv: list[str] | None = None) -> int:
         format="%(levelname)s %(name)s: %(message)s",
     )
     try:
+        if args.command == "image-gc":
+            from app.images import ImageStore, collect_old_files
+
+            if not args.images.is_dir():
+                raise ValueError("图片目录不存在")
+            conn = db.connect(args.db)
+            try:
+                count = collect_old_files(conn, ImageStore(args.images), apply=args.apply)
+                print(f"{'已删除' if args.apply else '可回收'} {count} 张孤儿图片")
+            finally:
+                conn.close()
+            return 0
         if args.command == "serve":
             return serve(args)
         return asyncio.run(run_users(args))

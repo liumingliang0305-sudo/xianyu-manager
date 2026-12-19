@@ -14,6 +14,7 @@ import asyncio
 import json
 import math
 import os
+import tempfile
 import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
@@ -100,10 +101,16 @@ class FileBlockStore:
 
     def save(self, blocks: dict[str, Block]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
         data = {account: asdict(block) for account, block in blocks.items()}
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, self.path)
+        with tempfile.NamedTemporaryFile(
+            dir=self.path.parent, mode="w", encoding="utf-8", delete=False
+        ) as tmp:
+            try:
+                json.dump(data, tmp, ensure_ascii=False, indent=1)
+                tmp.close()
+                os.replace(tmp.name, self.path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
 
 
 class Guard:

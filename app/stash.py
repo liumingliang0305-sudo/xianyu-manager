@@ -22,6 +22,7 @@ from typing import Any
 
 from app.db import Database, Row
 from xianyu_core.constants import WEB_HOST
+from xianyu_core.errors import InvalidInput
 from xianyu_core.item import ItemDetail
 
 # 搜索结果里正常远到不了，防止有人塞一大堆进来
@@ -72,17 +73,17 @@ class StashedItem:
         """页面发来的搜索结果（字段和搜索接口返回的一样）→ StashedItem。不对的抛 ValueError。"""
         item_id = str(fields.get("item_id") or "").strip()
         if not item_id.isdigit() or len(item_id) > 32:
-            raise ValueError("商品 ID 不对")
+            raise InvalidInput("商品 ID 不对")
         title = _text(fields.get("title"))
         if not title:
-            raise ValueError("商品没有标题")
+            raise InvalidInput("商品没有标题")
         price = fields.get("price_cent")
         if not isinstance(price, int) or price < 0:
-            raise ValueError("售价不对")
+            raise InvalidInput("售价不对")
         orig = fields.get("orig_price_cent")
         pic = _text(fields.get("pic_url"), MAX_URL)
         if pic and not pic.startswith(("http://", "https://")):
-            raise ValueError("主图地址不对")
+            raise InvalidInput("主图地址不对")
         want = fields.get("want_count")
         published = fields.get("published_at")
         if not isinstance(published, int | float) or published <= 0:
@@ -134,6 +135,14 @@ class StashedItem:
 class StashService:
     def __init__(self, db: Database):
         self._db = db
+
+    def by_ids(self, user_id: int, ids: set[str]) -> dict[str, StashedItem]:
+        if not ids:
+            return {}
+        rows = self._db.execute(
+            "SELECT * FROM search_stash WHERE user_id=%s AND item_id=ANY(%s)", (user_id, list(ids))
+        )
+        return {row["item_id"]: StashedItem.from_row(row) for row in rows}
 
     def list(self, user_id: int) -> list[StashedItem]:
         """最近暂存的在前。"""
@@ -195,11 +204,11 @@ class StashService:
         格式不对抛 ValueError，没暂存过这件抛 StashNotFoundError。
         """
         if str(item.get("itemId", "")) != item_id:
-            raise ValueError("详情里的商品 ID 和要存的对不上")
+            raise InvalidInput("详情里的商品 ID 和要存的对不上")
         try:
             detail = ItemDetail.parse({"itemDO": item})
         except (TypeError, ValueError, KeyError, AttributeError) as exc:
-            raise ValueError(f"商品详情的格式不对：{exc}") from None
+            raise InvalidInput(f"商品详情的格式不对：{exc}") from None
         row = self._db.execute(
             "UPDATE search_stash SET description = %s, images = %s, browse_count = %s,"
             " collect_count = %s, status = %s, status_text = %s, detail_at = %s,"

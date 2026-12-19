@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 
 LOCAL_URL = "postgresql://xianyu:xianyu@localhost:5432/xianyu"
@@ -48,6 +49,7 @@ class Database:
     """
 
     def __init__(self, url: str):
+        self._transaction_depth = 0
         self.url = url
         self._conn = self._connect()
 
@@ -61,18 +63,32 @@ class Database:
     @contextmanager
     def transaction(self) -> Iterator[None]:
         with self._live().transaction():
-            yield
+            self._transaction_depth += 1
+            try:
+                yield
+            finally:
+                self._transaction_depth -= 1
 
     def close(self) -> None:
         self._conn.close()
 
     def _live(self) -> psycopg.Connection[Row]:
-        if self._conn.closed:
+        if not self._transaction_depth and (self._conn.closed or self._conn.broken):
             self._conn = self._connect()
         return self._conn
 
     def _connect(self) -> psycopg.Connection[Row]:
-        return psycopg.connect(self.url, autocommit=True, row_factory=dict_row)
+        # 调用方连接串里的设置优先，尤其是 options 中的 search_path 等。
+        params = {
+            "connect_timeout": "5",
+            "keepalives": "1",
+            "keepalives_idle": "30",
+            "keepalives_interval": "10",
+            "keepalives_count": "3",
+            "options": "-c statement_timeout=60000",
+            **conninfo_to_dict(self.url),
+        }
+        return psycopg.connect(autocommit=True, row_factory=dict_row, **params)
 
 
 def connect(url: str | None = None) -> Database:

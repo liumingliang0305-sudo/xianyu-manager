@@ -319,3 +319,34 @@ def test_xym_command_reads_dotenv(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cli, "ENV_FILE", tmp_path / "missing.env")
     assert cli.entry() == 0  # 没有 .env 也照常跑
+
+
+def test_concurrent_password_checks_reserve_attempts(client, monkeypatch):
+    import concurrent.futures
+    import threading
+
+    reached = threading.Event()
+    release = threading.Event()
+    attempts = 0
+
+    async def authenticate(*args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == auth.MAX_FAILURES:
+            reached.set()
+        await asyncio.to_thread(release.wait, 5)
+        return None
+
+    monkeypatch.setattr(Users, "authenticate", authenticate)
+    body = {"username": "tester", "password": "wrong"}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=auth.MAX_FAILURES) as pool:
+        requests = [
+            pool.submit(client.post, "/api/auth/login", json=body) for _ in range(auth.MAX_FAILURES)
+        ]
+        try:
+            assert reached.wait(5)
+            assert client.post("/api/auth/login", json=body).status_code == 429
+            assert attempts == auth.MAX_FAILURES
+        finally:
+            release.set()
+        assert all(r.result().status_code == 401 for r in requests)

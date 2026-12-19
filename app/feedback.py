@@ -15,12 +15,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import re
 import time
-from collections import defaultdict
 from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -31,7 +29,16 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from app.db import Database, Row
-from app.images import ImageStore, StoredImage, drop_unused
+from app.images import (
+    ImageStore,
+    StoredImage,
+    drop_unused,
+    image_transaction,
+    publish_images,
+    stage_images,
+)
+from app.locks import KeyedLocks
+from xianyu_core.errors import InvalidInput
 
 # 种类 → 页面上叫什么、推到 GitHub 时打什么标签（仓库自带的默认标签，不用另建）
 KINDS = {"bug": "问题", "idea": "建议", "other": "其他"}
@@ -117,16 +124,16 @@ def load_github() -> tuple[str | None, str | None]:
 
 def _clean(kind: str, title: str, content: str, page: str) -> tuple[str, str, str, str]:
     if kind not in KINDS:
-        raise ValueError("反馈种类只能是问题、建议、其他")
+        raise InvalidInput("反馈种类只能是问题、建议、其他")
     title, content = title.strip(), content.strip()
     if not title:
-        raise ValueError("标题不能为空")
+        raise InvalidInput("标题不能为空")
     if len(title) > MAX_TITLE:
-        raise ValueError(f"标题最多 {MAX_TITLE} 字")
+        raise InvalidInput(f"标题最多 {MAX_TITLE} 字")
     if not content:
-        raise ValueError("请写一下具体情况")
+        raise InvalidInput("请写一下具体情况")
     if len(content) > MAX_CONTENT:
-        raise ValueError(f"具体情况最多 {MAX_CONTENT} 字")
+        raise InvalidInput(f"具体情况最多 {MAX_CONTENT} 字")
     return kind, title, content, page.strip()[:MAX_PAGE]
 
 
@@ -283,7 +290,7 @@ class FeedbackService:
         self._images = images
         self._revision = revision
         # 同一条反馈同时只推一次，免得连点两下建出两个 issue
-        self._pushing: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._pushing: KeyedLocks[int] = KeyedLocks()
 
     def _select(self, where: str, params: tuple[Any, ...], user_id: int | None) -> list[Feedback]:
         if user_id is not None:
@@ -305,9 +312,18 @@ class FeedbackService:
             raise FeedbackNotFoundError("找不到这条反馈")
         return found[0]
 
-    def save_image(self, data: bytes) -> StoredImage:
-        """先把一张截图存下来，提交反馈时带上返回的 sha。不是图片、太大时抛 ValueError。"""
-        return self._images.save(data)
+    async def save_image(self, user_id: int, data: bytes) -> StoredImage:
+        with stage_images(self._images) as staged:
+            stored = await staged.save_async(data)
+            with image_transaction(self._db):
+                self._db.execute(
+                    "INSERT INTO feedback_uploads (user_id,sha,created_at) VALUES (%s,%s,%s)"
+                    " ON CONFLICT (sha,user_id) DO UPDATE"
+                    " SET created_at=excluded.created_at, pending=true",
+                    (user_id, stored.sha, time.time()),
+                )
+                publish_images(staged, self._images)
+        return stored
 
     def image_path(self, feedback_id: int, sha: str, user_id: int | None = None) -> Path:
         """这条反馈里的一张截图的文件。看不到这条反馈、反馈里没这张图都当不存在。"""
@@ -317,13 +333,18 @@ class FeedbackService:
             raise FeedbackNotFoundError("找不到这张截图")
         return path
 
-    def _clean_images(self, images: Sequence[str]) -> list[str]:
+    def _clean_images(self, user_id: int, images: Sequence[str]) -> list[str]:
         shas = list(dict.fromkeys(images))  # 去重，保留顺序
         if len(shas) > MAX_IMAGES:
-            raise ValueError(f"截图最多 {MAX_IMAGES} 张")
+            raise InvalidInput(f"截图最多 {MAX_IMAGES} 张")
         for sha in shas:
-            if not self._images.path(sha).exists():
-                raise ValueError("有截图没传上，删掉重新加一下")
+            path = self._images.path(sha)
+            owned = self._db.execute(
+                "SELECT 1 FROM feedback_uploads WHERE user_id=%s AND sha=%s",
+                (user_id, sha),
+            ).fetchone()
+            if not owned or not path.exists():
+                raise InvalidInput("有截图没传上，删掉重新加一下")
         return shas
 
     def create(
@@ -338,37 +359,49 @@ class FeedbackService:
         images: Sequence[str] = (),
     ) -> Feedback:
         kind, title, content, page = _clean(kind, title, content, page)
-        shas = self._clean_images(images)
-        now = time.time()
-        row = self._db.execute(
-            "INSERT INTO feedback (user_id, kind, title, content, page, user_agent, revision,"
-            " images, created_at, updated_at)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
-            (
-                user_id,
-                kind,
-                title,
-                content,
-                page,
-                user_agent.strip()[:MAX_USER_AGENT],
-                self._revision,
-                json.dumps(shas),
-                now,
-                now,
-            ),
-        ).fetchone()
+        with image_transaction(self._db):
+            shas = self._clean_images(user_id, images)
+            now = time.time()
+            row = self._db.execute(
+                "INSERT INTO feedback (user_id, kind, title, content, page, user_agent, revision,"
+                " images, created_at, updated_at)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                (
+                    user_id,
+                    kind,
+                    title,
+                    content,
+                    page,
+                    user_agent.strip()[:MAX_USER_AGENT],
+                    self._revision,
+                    json.dumps(shas),
+                    now,
+                    now,
+                ),
+            ).fetchone()
+            self._db.execute(
+                "UPDATE feedback_uploads SET pending=false WHERE user_id=%s AND sha=ANY(%s)",
+                (user_id, shas),
+            )
         assert row is not None
         return self.get(row["id"])
 
     def delete(self, feedback_id: int, user_id: int | None = None) -> None:
-        feedback = self.get(feedback_id, user_id)
-        self._db.execute("DELETE FROM feedback WHERE id = %s", (feedback_id,))
-        drop_unused(self._db, self._images, feedback.images)
+        with image_transaction(self._db):
+            feedback = self.get(feedback_id, user_id)
+            self._db.execute("DELETE FROM feedback WHERE id = %s", (feedback_id,))
+            self._db.execute(
+                "DELETE FROM feedback_uploads u WHERE user_id=%s AND sha=ANY(%s) AND NOT pending"
+                " AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.user_id=u.user_id"
+                " AND f.images::jsonb ? u.sha)",
+                (feedback.user_id, feedback.images),
+            )
+            drop_unused(self._db, self._images, feedback.images)
 
     def set_status(self, feedback_id: int, status: str) -> Feedback:
         """open 待处理，done 处理完了。"""
         if status not in STATUSES:
-            raise ValueError("状态只能是待处理、已处理")
+            raise InvalidInput("状态只能是待处理、已处理")
         cursor = self._db.execute(
             "UPDATE feedback SET status = %s, updated_at = %s WHERE id = %s",
             (status, time.time(), feedback_id),
@@ -395,14 +428,14 @@ class FeedbackService:
             title = draft.title if title is None else title.strip()
             body = draft.body if body is None else body.strip()
             if not title:
-                raise ValueError("issue 标题不能为空")
+                raise InvalidInput("issue 标题不能为空")
             if len(title) > MAX_ISSUE_TITLE:
-                raise ValueError(f"issue 标题最多 {MAX_ISSUE_TITLE} 字")
+                raise InvalidInput(f"issue 标题最多 {MAX_ISSUE_TITLE} 字")
             if len(body) > MAX_ISSUE_BODY:
-                raise ValueError(f"issue 正文最多 {MAX_ISSUE_BODY} 字")
+                raise InvalidInput(f"issue 正文最多 {MAX_ISSUE_BODY} 字")
             chosen = set(feedback.images if images is None else images)
             if chosen - set(feedback.images):
-                raise ValueError("要推的截图不在这条反馈里")
+                raise InvalidInput("要推的截图不在这条反馈里")
             # 截图编号按反馈里的顺序，和页面上的「截图 1、截图 2」对得上
             numbered = [(n, sha) for n, sha in enumerate(feedback.images, 1) if sha in chosen]
             if numbered:

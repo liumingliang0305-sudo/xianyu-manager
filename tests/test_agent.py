@@ -38,6 +38,13 @@ class FakeModel:
             yield chunk
 
 
+@pytest.fixture(autouse=True)
+def public_cdn_dns(monkeypatch):
+    monkeypatch.setattr(
+        "app.webpage.getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))]
+    )
+
+
 @pytest.fixture
 def model():
     return FakeModel()
@@ -576,3 +583,34 @@ def test_model_without_key_is_unavailable(monkeypatch, database, key):
     service = AgentService(database, None, None, "openai:gpt-6.1-sol")  # type: ignore[arg-type]
     assert service.model_label == ""
     assert "OPENAI_API_KEY" in service.unavailable
+
+
+def test_chat_list_batches_each_attachment_table_once(client, database, monkeypatch):
+    from app.db import Database
+
+    database.execute(
+        "INSERT INTO third_party_sources"
+        " (user_id,source_id,url,title,content,platform,imported_at,updated_at)"
+        " SELECT id,'source','https://example.org','示例','正文','网页',0,0"
+        " FROM users WHERE username='tester'"
+    )
+    body = {
+        "source_id": "source",
+        "pdd_goods_id": GOODS_ID,
+        "stash_item_id": "1001",
+        "template_id": template(client)["id"],
+    }
+    for _ in range(3):
+        assert client.post(CHATS, json=body).status_code == 200
+    queries = []
+    execute = Database.execute
+
+    def counted(self, query, params=()):
+        queries.append(query)
+        return execute(self, query, params)
+
+    monkeypatch.setattr(Database, "execute", counted)
+    chats = client.get(CHATS).json()["chats"]
+    assert len(chats) == 3 and all(c["source"]["title"] == "示例" for c in chats)
+    for table in ("pdd_goods", "search_stash", "third_party_sources", "prompt_templates"):
+        assert sum(f"FROM {table} " in q for q in queries) == 1

@@ -19,6 +19,8 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
+from xianyu_core.errors import InvalidInput
+
 MAX_HTML_BYTES = 3 * 1024 * 1024
 MAX_JSON_BYTES = 8 * 1024 * 1024
 USER_AGENT = "Mozilla/5.0 (compatible; XianyuManager/1.0)"
@@ -65,7 +67,7 @@ def canonical_url(value: str, *, clean_share: bool = True) -> str:
         if parts.port is not None:
             netloc += f":{parts.port}"
     except ValueError as exc:
-        raise ValueError("请输入完整的公开网页链接（http:// 或 https://）") from exc
+        raise InvalidInput("请输入完整的公开网页链接（http:// 或 https://）") from exc
     query = parts.query
     if clean_share and host_in(host, ARTICLE_HOSTS):
         # 简篇的裸域名会返回空页面，文章入口固定使用 www；CDN 子域名保持原样。
@@ -87,7 +89,7 @@ async def public_url(url: str) -> str:
             getaddrinfo, parts.hostname, parts.port or 443, type=SOCK_STREAM
         )
     except OSError as exc:
-        raise ValueError("链接的域名无法解析，请检查地址") from exc
+        raise InvalidInput("链接的域名无法解析，请检查地址") from exc
     # Clash 等代理把域名解析为 198.18/15 的 Fake-IP。只对已知平台的 HTTPS 域名兼容这个
     # 保留段；仍校验 TLS 证书，任意网页、IP 字面量、内网地址都不走这个例外。
     provider_proxy = (
@@ -100,7 +102,7 @@ async def public_url(url: str) -> str:
         not ip.is_global and not (provider_proxy and ip.version == 4 and ip in FAKE_IP_NETWORK)
         for ip in ips
     ):
-        raise ValueError("只支持公开网页，不能访问本机或内网地址")
+        raise InvalidInput("只支持公开网页，不能访问本机或内网地址")
     return str(ips[0])
 
 
@@ -204,21 +206,21 @@ async def fetch(
             if r.is_redirect:
                 location = r.headers.get("location")
                 if not location or method != "GET":
-                    raise ValueError("网页跳转地址无效")
+                    raise InvalidInput("网页跳转地址无效")
                 url = urljoin(url, location)
                 fragment = urlsplit(url).fragment or fragment
                 continue
             r.raise_for_status()
             content_type = r.headers.get("content-type", "").split(";", 1)[0].lower().strip()
             if not ACCEPTS[kind](content_type):
-                raise ValueError(WRONG_KIND[kind])
+                raise InvalidInput(WRONG_KIND[kind])
             data = bytearray()
             async for chunk in r.aiter_bytes():
+                if len(data) + len(chunk) > limit:
+                    raise InvalidInput(TOO_LARGE[kind])
                 data.extend(chunk)
-                if len(data) > limit:
-                    raise ValueError(TOO_LARGE[kind])
             return Fetched(bytes(data), url, fragment, r.encoding or "utf-8", r.headers)
-    raise ValueError("网页跳转次数过多")
+    raise InvalidInput("网页跳转次数过多")
 
 
 # 普通 HTML 的轻量树：既处理常见正文容器，也用于把富文本片段转成纯文本。

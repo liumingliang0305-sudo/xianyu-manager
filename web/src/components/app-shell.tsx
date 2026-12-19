@@ -24,7 +24,7 @@ import {
   WarehouseIcon,
 } from "lucide-react"
 import { useTheme } from "next-themes"
-import { useState, type ComponentType, type ReactNode } from "react"
+import { Suspense, useState, type ComponentType, type ReactNode } from "react"
 import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router"
 import { toast } from "sonner"
 
@@ -491,7 +491,9 @@ export function AppShell() {
         className="my-2 mr-2 min-h-[calc(100svh-1rem)] min-w-0 flex-1 rounded-2xl border bg-background outline-none"
       >
         <div className="mx-auto max-w-[1200px] px-4 pt-6 pb-10 sm:px-6">
-          <Content onLogin={openLogin} />
+          <Suspense fallback={<Skeleton className="h-64" />}>
+            <Content onLogin={openLogin} />
+          </Suspense>
         </div>
       </main>
       <LoginDialog open={loginOpen} onOpenChange={setLoginOpen} />

@@ -7,16 +7,24 @@ SHA-256，同一张图只存一份。发布时再传到闲鱼，传过的地址�
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import os
+import re
+import tempfile
+import time
 import uuid
 from collections.abc import Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PIL import Image, ImageOps, UnidentifiedImageError
+
+from xianyu_core.errors import InvalidInput
 
 if TYPE_CHECKING:
     from app.db import Database
@@ -55,41 +63,118 @@ class ImageStore:
             os.replace(tmp, path)
         return StoredImage(sha=sha, width=width, height=height)
 
+    async def save_async(self, data: bytes) -> StoredImage:
+        worker = asyncio.create_task(asyncio.to_thread(self.save, data))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # 临时目录的所有者须等线程停止写文件，才能退出并清除目录。
+            await worker
+            raise
+
     def read(self, sha: str) -> bytes:
         return self.path(sha).read_bytes()
 
     def path(self, sha: str) -> Path:
         if len(sha) != 64 or not all(c in "0123456789abcdef" for c in sha):
-            raise ValueError("图片编号不对")
+            raise InvalidInput("图片编号不对")
         return self.root / f"{sha}.jpg"
 
     def delete(self, sha: str) -> None:
         self.path(sha).unlink(missing_ok=True)
 
 
+@contextmanager
+def image_transaction(db: Database):
+    # 文件系统和数据库共用同一把事务锁，只包住落盘和登记引用，不包住下载或解码。
+    with db.transaction():
+        db.execute("SELECT pg_advisory_xact_lock(71802531)")
+        yield
+
+
+@contextmanager
+def stage_images(store: ImageStore):
+    """工作线程写独立目录，提交时才将 JPEG 原子移入公共目录。"""
+    store.root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=store.root) as directory:
+        yield ImageStore(directory)
+
+
+def publish_images(staged: ImageStore, store: ImageStore) -> None:
+    for path in staged.root.glob("*.jpg"):
+        os.replace(path, store.root / path.name)
+
+
 def drop_unused(db: Database, store: ImageStore, shas: Iterable[str]) -> None:
-    """草稿、拼多多、第三方货源和问题反馈都没用到的图片才删。sha 存在 JSON 文本里。"""
-    for sha in set(shas):
-        pattern = f'%"{sha}"%'
-        used = db.execute(
-            "SELECT 1 FROM drafts WHERE images LIKE %s"
-            " UNION ALL SELECT 1 FROM pdd_goods WHERE data LIKE %s"
-            " UNION ALL SELECT 1 FROM third_party_sources WHERE images LIKE %s"
-            " UNION ALL SELECT 1 FROM feedback WHERE images LIKE %s LIMIT 1",
-            (pattern, pattern, pattern, pattern),
-        ).fetchone()
-        if not used:
-            store.delete(sha)
+    candidates = set(shas)
+    if candidates:
+        with image_transaction(db):
+            for sha in _unused(db, candidates):
+                store.delete(sha)
+
+
+def _unused(db: Database, shas: Iterable[str]) -> list[str]:
+    rows = db.execute(
+        "SELECT sha FROM unnest(%s::text[]) AS candidate(sha) WHERE NOT EXISTS ("
+        "SELECT 1 FROM drafts WHERE"
+        " jsonb_path_query_array(images::jsonb, '$[*].sha') ? candidate.sha"
+        " UNION ALL SELECT 1 FROM pdd_goods WHERE"
+        " jsonb_path_query_array(data::jsonb, '$.**.sha') ? candidate.sha"
+        " UNION ALL SELECT 1 FROM third_party_sources WHERE"
+        " jsonb_path_query_array(images::jsonb, '$[*].sha') ? candidate.sha"
+        " UNION ALL SELECT 1 FROM feedback WHERE (images::jsonb) ? candidate.sha"
+        " UNION ALL SELECT 1 FROM feedback_uploads WHERE sha = candidate.sha)",
+        (list(shas),),
+    )
+    return [r["sha"] for r in rows]
+
+
+def collect_old_files(db: Database, store: ImageStore, *, apply: bool) -> int:
+    """升级前没有上传记录的孤儿文件。只检查超过一天、符合存储命名的 JPEG。"""
+    cutoff = time.time() - 86400
+    count = 0
+    candidates = (p for p in store.root.glob("*.jpg") if re.fullmatch(r"[0-9a-f]{64}", p.stem))
+    for paths in batched(candidates, 256):
+        with image_transaction(db):
+            shas = [
+                p.stem
+                for p in paths
+                if not p.is_symlink() and p.is_file() and p.stat().st_mtime < cutoff
+            ]
+            unused = _unused(db, shas)
+            count += len(unused)
+            if apply:
+                for sha in unused:
+                    store.delete(sha)
+    return count
+
+
+def expire_uploads(db: Database, store: ImageStore) -> None:
+    with image_transaction(db):
+        cutoff = time.time() - 86400
+        db.execute(
+            "UPDATE feedback_uploads u SET pending=false WHERE pending AND created_at < %s"
+            " AND EXISTS (SELECT 1 FROM feedback f WHERE f.user_id=u.user_id"
+            " AND f.images::jsonb ? u.sha)",
+            (cutoff,),
+        )
+        rows = db.execute(
+            "DELETE FROM feedback_uploads u WHERE pending AND created_at < %s"
+            " AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.user_id=u.user_id"
+            " AND f.images::jsonb ? u.sha) RETURNING sha",
+            (cutoff,),
+        )
+        drop_unused(db, store, [r["sha"] for r in rows])
 
 
 def normalize(data: bytes) -> tuple[bytes, int, int]:
     """任意支持的图片 → (JPEG 内容, 宽, 高)。"""
     if len(data) > MAX_BYTES:
-        raise ValueError(f"图片太大，最大 {MAX_BYTES // 1024 // 1024} MB")
+        raise InvalidInput(f"图片太大，最大 {MAX_BYTES // 1024 // 1024} MB")
     try:
         with Image.open(io.BytesIO(data)) as img:
             if img.format not in FORMATS:
-                raise ValueError("只支持 JPG、PNG、WEBP、GIF、BMP 图片")
+                raise InvalidInput("只支持 JPG、PNG、WEBP、GIF、BMP 图片")
             img = ImageOps.exif_transpose(img)
             img.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)
             img = _flatten(img)
@@ -97,7 +182,7 @@ def normalize(data: bytes) -> tuple[bytes, int, int]:
             img.save(out, "JPEG", quality=QUALITY, optimize=True)
             return out.getvalue(), img.width, img.height
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
-        raise ValueError("不是能识别的图片") from exc
+        raise InvalidInput("不是能识别的图片") from exc
 
 
 def _flatten(img: Image.Image) -> Image.Image:

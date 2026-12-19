@@ -18,9 +18,13 @@
 		}
 	}
 
-	# 最大的请求是导入 cookie、改描述，几 KB
-	request_body {
-		max_size 1MB
+	@images path /api/accounts/*/drafts/*/images /api/feedback/images
+	@other not path /api/accounts/*/drafts/*/images /api/feedback/images
+	request_body @images {
+		max_size 25MB
+	}
+	request_body @other {
+		max_size 2MB
 	}
 
 	header {
@@ -30,7 +34,7 @@
 	}
 
 	# 消息推送（SSE）不压缩，压缩会攒着不发
-	@compressible not path */messages/stream
+	@compressible not path */messages/stream /api/agent/chats/*/messages
 	encode @compressible zstd gzip
 
 	# Caddy 不信客户端自己带的 X-Forwarded-For，转给后台的是真实来源地址（登录按 IP 限次用）

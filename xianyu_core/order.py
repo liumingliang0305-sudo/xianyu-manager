@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Any
 
 from xianyu_core.clock import BEIJING
+from xianyu_core.errors import InvalidInput
 from xianyu_core.item import yuan_to_cent
 from xianyu_core.mtop import MtopClient
 
@@ -397,7 +398,7 @@ class OrderApi:
         """改待付款订单的价格。`fees` 是 {price_fields 里的 key: 新金额（分）}，要带上全部几项。"""
         for key, cents in fees.items():
             if cents < 0:
-                raise ValueError(f"{key} 不能是负数")
+                raise InvalidInput(f"{key} 不能是负数")
         payload: dict[str, Any] = {key: str(cents) for key, cents in fees.items()}
         payload["orderId"] = order_id
         await self._mtop.call(ADJUST_PRICE_API, payload, spm_cnt=SPM_ORDER)

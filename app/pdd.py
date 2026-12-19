@@ -31,9 +31,19 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from app import webpage
 from app.db import Database, Row
 from app.drafts import pick_images
-from app.images import ImageStore, drop_unused
+from app.images import (
+    MAX_BYTES,
+    ImageStore,
+    drop_unused,
+    image_transaction,
+    publish_images,
+    stage_images,
+)
+from app.locks import KeyedLocks
+from xianyu_core.errors import InvalidInput
 from xianyu_core.publish import MAX_IMAGES
 
 log = logging.getLogger(__name__)
@@ -44,7 +54,6 @@ MAX_GALLERY = 30
 MAX_DETAIL = 80
 MAX_SKUS = 300
 DOWNLOAD_CONCURRENCY = 6
-DOWNLOAD_TIMEOUT = 30.0
 
 
 class PddGoodsNotFoundError(LookupError):
@@ -169,13 +178,13 @@ def parse(payload: dict[str, Any]) -> PddGoods:
     """
     goods = payload.get("goods")
     if not isinstance(goods, dict):
-        raise ValueError("没有商品数据")
+        raise InvalidInput("没有商品数据")
     goods_id = str(goods.get("goodsID") or "").strip()
     if not goods_id.isdigit():
-        raise ValueError("商品数据里没有商品 ID")
+        raise InvalidInput("商品数据里没有商品 ID")
     title = str(goods.get("goodsName") or "").strip()
     if not title:
-        raise ValueError("商品数据里没有标题")
+        raise InvalidInput("商品数据里没有标题")
     mall = payload.get("mall") if isinstance(payload.get("mall"), dict) else {}
 
     images = _images(goods.get("topGallery"), MAX_GALLERY)
@@ -233,7 +242,15 @@ class PddService:
         self._images = images
         self._transport = transport
         # 同一个货源同一时间只有一处在改（插件连点两下、页面上同时点重新下载）
-        self._locks: defaultdict[tuple[int, str], asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._locks: KeyedLocks[tuple[int, str]] = KeyedLocks()
+
+    def by_ids(self, user_id: int, ids: set[str]) -> dict[str, PddGoods]:
+        if not ids:
+            return {}
+        rows = self._db.execute(
+            "SELECT * FROM pdd_goods WHERE user_id=%s AND goods_id=ANY(%s)", (user_id, list(ids))
+        )
+        return {row["goods_id"]: PddGoods.from_row(row) for row in rows}
 
     def list(self, user_id: int) -> list[PddGoods]:
         rows = self._db.execute(
@@ -293,13 +310,14 @@ class PddService:
         async with self._locks[(user_id, goods_id)]:
             return await self._download(user_id, goods_id)
 
-    def delete(self, user_id: int, goods_id: str) -> None:
+    async def delete(self, user_id: int, goods_id: str) -> None:
         """删掉货源和只有它用的图片。照它建的草稿不受影响（草稿用的图还在用，不会删）。"""
-        goods = self.get(user_id, goods_id)
-        self._db.execute(
-            "DELETE FROM pdd_goods WHERE user_id = %s AND goods_id = %s", (user_id, goods_id)
-        )
-        drop_unused(self._db, self._images, goods.shas())
+        async with self._locks[(user_id, goods_id)]:
+            goods = self.get(user_id, goods_id)
+            self._db.execute(
+                "DELETE FROM pdd_goods WHERE user_id = %s AND goods_id = %s", (user_id, goods_id)
+            )
+            drop_unused(self._db, self._images, goods.shas())
 
     def draft_images(self, goods: PddGoods, shas: Sequence[str] | None = None) -> list[PddImage]:
         """建草稿用的图。`shas` 是用户挑的（主图、详情图、规格图都行），按挑的顺序；
@@ -324,28 +342,32 @@ class PddService:
         if not pending:
             return goods
         gate = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
-        async with httpx.AsyncClient(
-            transport=self._transport, timeout=DOWNLOAD_TIMEOUT, follow_redirects=True
-        ) as client:
+        with stage_images(self._images) as staged:
+            async with webpage.public_client(self._transport) as client:
 
-            async def fetch(url: str) -> None:
-                async with gate:
-                    try:
-                        resp = await client.get(url)
-                        resp.raise_for_status()
-                        # 转 JPEG 要解压、压缩，放到线程里做，不卡住消息连接这些
-                        stored = await asyncio.to_thread(self._images.save, resp.content)
-                    except (httpx.HTTPError, ValueError, OSError) as exc:
-                        log.warning("下载拼多多图片失败 %s：%s", url, exc)
-                        return
-                for img in pending[url]:
-                    img.sha, img.width, img.height = stored.sha, stored.width, stored.height
+                async def fetch(url: str) -> None:
+                    async with gate:
+                        try:
+                            resp = await webpage.fetch(
+                                client, url, kind="image", max_bytes=MAX_BYTES
+                            )
+                            # 转 JPEG 要解压、压缩，放到线程里做，不卡住消息连接这些
+                            stored = await staged.save_async(resp.data or b"")
+                        except (httpx.HTTPError, ValueError, OSError) as exc:
+                            log.warning("下载拼多多图片失败 %s：%s", url, exc)
+                            return
+                    for img in pending[url]:
+                        img.sha, img.width, img.height = stored.sha, stored.width, stored.height
 
-            await asyncio.gather(*(fetch(url) for url in pending))
-        self._db.execute(
-            "UPDATE pdd_goods SET data = %s WHERE user_id = %s AND goods_id = %s",
-            (goods.to_data(), user_id, goods_id),
-        )
+                await asyncio.gather(*(fetch(url) for url in pending))
+            with image_transaction(self._db):
+                updated = self._db.execute(
+                    "UPDATE pdd_goods SET data = %s WHERE user_id = %s AND goods_id = %s",
+                    (goods.to_data(), user_id, goods_id),
+                )
+                if not updated.rowcount:
+                    raise PddGoodsNotFoundError(f"找不到货源 {goods_id}")
+                publish_images(staged, self._images)
         return goods
 
 

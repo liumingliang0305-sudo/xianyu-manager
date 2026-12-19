@@ -463,6 +463,8 @@ def test_owned_sources_and_images_only_and_plugin_cannot_import(client, database
     sign_in(client, username="other")
     assert client.get("/api/sources").json()["sources"] == []
     path = f"/api/sources/{source_id}"
+    payload = {"kind": "bug", "title": "截图", "content": "附件", "images": [source["cover_sha"]]}
+    assert client.post("/api/feedback", json=payload).status_code == 400
     assert client.get(path).status_code == 404
     assert client.get(f"{path}/images/{source['cover_sha']}").status_code == 404
     assert client.post(f"{path}/images").status_code == 404

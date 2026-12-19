@@ -15,7 +15,10 @@ import ipaddress
 import os
 import secrets
 import time
-from collections import defaultdict, deque
+from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import jwt
@@ -85,32 +88,56 @@ class AccessTokens:
             raise NotSignedInError("登录凭证不对") from exc
 
 
+@dataclass
+class _Attempts:
+    failures: deque[float] = field(default_factory=deque)
+    active: int = 0
+
+
 class LoginLimiter:
-    """按一个键（用户名，或者来源 IP）记输错的次数，防暴力猜密码。只在内存里，重启清零。"""
+    """检查与占位在同一事件循环内完成；验证期间保留名额。"""
 
     def __init__(self, *, max_failures: int = MAX_FAILURES, window: float = FAILURE_WINDOW):
         self._max = max_failures
         self._window = window
-        self._failures: defaultdict[str, deque[float]] = defaultdict(deque)
+        self._next_sweep = 0.0
+        self._entries: dict[str, _Attempts] = {}
 
-    def check(self, key: str) -> None:
-        now = time.time()
-        failures = self._failures.get(key)
-        if not failures:
+    @contextmanager
+    def attempt(self, key: str | None, *, reset_on_success: bool = False) -> Iterator[None]:
+        if key is None:
+            yield
             return
-        while failures and failures[0] <= now - self._window:
-            failures.popleft()
-        if not failures:
-            del self._failures[key]
-        elif len(failures) >= self._max:
-            minutes = max(1, round((failures[0] + self._window - now) / 60))
-            raise TooManyAttemptsError(f"密码输错次数太多，{minutes} 分钟后再试")
-
-    def failed(self, key: str) -> None:
-        self._failures[key].append(time.time())
-
-    def succeeded(self, key: str) -> None:
-        self._failures.pop(key, None)
+        now = time.monotonic()
+        cutoff = now - self._window
+        if now >= self._next_sweep:
+            self._next_sweep = now + min(60, self._window)
+            for stale in [
+                k for k, e in self._entries.items() if not e.active and e.failures[-1] <= cutoff
+            ]:
+                del self._entries[stale]
+        entry = self._entries.get(key)
+        if entry is None:
+            if len(self._entries) >= 10000:
+                raise TooManyAttemptsError("登录请求太多，请稍后再试")
+            entry = self._entries[key] = _Attempts()
+        while entry.failures and entry.failures[0] <= cutoff:
+            entry.failures.popleft()
+        if len(entry.failures) + entry.active >= self._max:
+            raise TooManyAttemptsError("密码尝试次数太多，请稍后再试")
+        entry.active += 1
+        try:
+            yield
+        except LoginFailedError:
+            entry.failures.append(time.monotonic())
+            raise
+        else:
+            if reset_on_success:
+                entry.failures.clear()
+        finally:
+            entry.active -= 1
+            if not entry.active and not entry.failures:
+                del self._entries[key]
 
 
 def client_ip(host: str | None) -> str | None:

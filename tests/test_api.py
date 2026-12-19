@@ -691,10 +691,15 @@ def test_published_draft_description_cannot_be_replaced(client, platform):
 
 def test_other_users_cannot_see_drafts(client, database_url):
     draft = client.post(drafts_url()).json()
+    path = drafts_url(f"/{draft['id']}/images")
+    sha = client.post(path, content=png()).json()["images"][0]["sha"]
     add_user(database_url, "other")
     sign_in(client, "other")
     resp = client.get(drafts_url(f"/{draft['id']}"))
     assert (resp.status_code, resp.json()["code"]) == (404, "account_not_found")
+    assert client.get(f"{path}/{sha}").status_code == 404
+    payload = {"kind": "bug", "title": "截图", "content": "附件", "images": [sha]}
+    assert client.post("/api/feedback", json=payload).status_code == 400
 
 
 def test_place_search(tmp_path, accounts, platform, database_url, client):
@@ -720,3 +725,33 @@ def test_place_search(tmp_path, accounts, platform, database_url, client):
         draft = other.post(drafts_url()).json()
         draft = other.put(drafts_url(f"/{draft['id']}"), json={"address": place["address"]}).json()
         assert draft["address"]["gps"] == "39.903030,116.427287"
+
+
+@pytest.mark.parametrize("length", [None, "1", "-1", "invalid"])
+def test_upload_stream_limit(length, monkeypatch):
+    import asyncio
+
+    from fastapi import Request
+
+    from app import images
+    from app.routes.dependencies import read_body_limited
+    from xianyu_core.errors import InvalidInput
+
+    chunks = iter([b"abc", b"def"])
+
+    async def receive():
+        return {"type": "http.request", "body": next(chunks), "more_body": True}
+
+    monkeypatch.setattr(images, "MAX_BYTES", 4)
+    headers = [(b"content-length", length.encode())] if length is not None else []
+    with pytest.raises(InvalidInput):
+        asyncio.run(read_body_limited(Request({"type": "http", "headers": headers}, receive)))
+
+
+def test_internal_value_errors_do_not_return_business_validation(client, monkeypatch):
+    def broken(*args):
+        raise ValueError("internal parser state")
+
+    monkeypatch.setattr(client.app.state.matrix, "stats", broken)
+    with pytest.raises(ValueError, match="internal parser state"):
+        client.get("/api/accounts")

@@ -49,12 +49,14 @@ import websockets
 
 from app.accounts import Accounts
 from app.db import Database, Row
+from app.locks import KeyedLocks
 from app.login import same_login
 from xianyu_core.credential import Credential
 from xianyu_core.errors import (
     AuthRequiredError,
     CircuitOpenError,
     ImRejectedError,
+    InvalidInput,
     RiskControlError,
     XianyuError,
 )
@@ -147,6 +149,7 @@ class ImLock:
         """抢锁，抢到（或者本来就是自己的）返回 True，别的进程拿着返回 False。不等。"""
         if self._file:
             return True
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         file = self.path.open("a+", encoding="utf-8")  # 先不清空，抢到了再写
         try:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -687,9 +690,9 @@ class MessageHub:
         self._lines: dict[str, _Line] = {}
         self._claims: dict[str, ImLock] = {}
         self._subscribers: defaultdict[str, set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
-        self._fetch_locks: defaultdict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._send_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._name_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._fetch_locks: KeyedLocks[tuple[str, str]] = KeyedLocks()
+        self._send_locks: KeyedLocks[str] = KeyedLocks()
+        self._name_locks: KeyedLocks[str] = KeyedLocks()
         self._background: set[asyncio.Task[Any]] = set()
         self._watcher: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -793,7 +796,7 @@ class MessageHub:
         """手动重新连接：断开现有的（如果有），马上重连。"""
         self._require_running()
         if account_id not in self._accounts.ids():
-            raise ValueError(f"找不到账号 {account_id}")
+            raise InvalidInput(f"找不到账号 {account_id}")
         self._start(account_id)
 
     async def stop(self, account_id: str) -> None:
@@ -992,7 +995,17 @@ class MessageHub:
             self._rechecking.discard(key)  # 从这以后再有动静，另排一次
         if self.store.awaiting_read_since(account_id, cid) is None:
             return
-        self._rechecked[key] = time.monotonic()
+        now = time.monotonic()
+        while self._rechecked:
+            oldest = next(iter(self._rechecked))
+            if (
+                len(self._rechecked) < 4096
+                and self._rechecked[oldest] > now - self._recheck_interval
+            ):
+                break
+            del self._rechecked[oldest]
+        self._rechecked.pop(key, None)
+        self._rechecked[key] = now
         try:
             await self.fetch_newest(account_id, cid, self._online(account_id))
         except (ImOfflineError, XianyuError) as exc:
@@ -1079,7 +1092,7 @@ class MessageHub:
         """页面上用：拉一个会话最新的消息，或者往前翻一页。"""
         conn = self._online(account_id)
         if self.store.conversation(account_id, cid) is None:
-            raise ValueError(f"本地没有会话 {cid}")
+            raise InvalidInput(f"本地没有会话 {cid}")
         if older:
             added = await self.fetch_older(account_id, cid, conn)
         else:
@@ -1096,7 +1109,7 @@ class MessageHub:
         """
         conversation = self.store.conversation(account_id, cid)
         if conversation is None:
-            raise ValueError(f"本地没有会话 {cid}")
+            raise InvalidInput(f"本地没有会话 {cid}")
         if conversation.unread == 0:
             return 0
         conn = self._online(account_id)
@@ -1204,14 +1217,14 @@ class MessageHub:
         """
         text = text.strip()
         if not text:
-            raise ValueError("消息不能是空的")
+            raise InvalidInput("消息不能是空的")
         if len(text) > MAX_TEXT:
-            raise ValueError(f"一条消息最多 {MAX_TEXT} 个字，现在有 {len(text)} 个")
+            raise InvalidInput(f"一条消息最多 {MAX_TEXT} 个字，现在有 {len(text)} 个")
         conversation = self.store.conversation(account_id, cid)
         if conversation is None:
-            raise ValueError(f"本地没有会话 {cid}")
+            raise InvalidInput(f"本地没有会话 {cid}")
         if conversation.biz_type != "1" or not conversation.peer_id:
-            raise ValueError("只能回复商品会话")
+            raise InvalidInput("只能回复商品会话")
         self._online(account_id)
         async with self._send_locks[account_id]:
             guard = self._accounts.guard

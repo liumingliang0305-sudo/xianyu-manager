@@ -61,6 +61,7 @@ from app.prompt_templates import PromptTemplate, PromptTemplateService
 from app.sources import Source, SourceImage, SourceService
 from app.stash import StashedItem, StashService
 from xianyu_core.clock import beijing_time
+from xianyu_core.errors import InvalidInput
 from xianyu_core.item import cent_to_yuan
 from xianyu_core.publish import MAX_DESC, MAX_IMAGES
 
@@ -192,12 +193,12 @@ class ChatImages:
         if shas is None:
             shas = self.selected
         if len(shas) > MAX_IMAGES:
-            raise ValueError(f"最多 {MAX_IMAGES} 张图片")
+            raise InvalidInput(f"最多 {MAX_IMAGES} 张图片")
         if len(set(shas)) != len(shas):
-            raise ValueError("同一张图片选了两次")
+            raise InvalidInput("同一张图片选了两次")
         by_sha = {img.sha: img for img in self.images}
         if any(sha not in by_sha for sha in shas):
-            raise ValueError("只能用这个对话带的货源里已经下载下来的图片")
+            raise InvalidInput("只能用这个对话带的货源里已经下载下来的图片")
         return [by_sha[sha] for sha in shas]
 
 
@@ -404,13 +405,13 @@ class AgentService:
             self._pdd.get(user_id, pdd_goods_id)
         if source_id:
             if self._sources is None:
-                raise ValueError("第三方货源服务不可用")
+                raise RuntimeError("第三方货源服务不可用")
             self._sources.get(user_id, source_id)
         if stash_item_id and self._stash.find(user_id, stash_item_id) is None:
-            raise ValueError(f"暂存里没有商品 {stash_item_id}")
+            raise InvalidInput(f"暂存里没有商品 {stash_item_id}")
         if template_id is not None:
             if self._templates is None:
-                raise ValueError("模板服务不可用")
+                raise RuntimeError("模板服务不可用")
             self._templates.get(user_id, template_id)
         now = time.time()
         row = self._db.execute(
@@ -485,9 +486,9 @@ class AgentService:
             raise AgentUnavailableError(self.unavailable)
         text = text.strip()
         if not text:
-            raise ValueError("消息是空的")
+            raise InvalidInput("消息是空的")
         if len(text) > MAX_PROMPT:
-            raise ValueError(f"一条消息最多 {MAX_PROMPT} 字")
+            raise InvalidInput(f"一条消息最多 {MAX_PROMPT} 字")
         self.get(user_id, chat_id)
         return self._run(user_id, chat_id, text, self._model)
 

@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from xianyu_core.errors import PublishBlockedError, XianyuError
+from xianyu_core.errors import InvalidInput, PublishBlockedError, XianyuError
 from xianyu_core.item import PUBLISH_SOURCE, SPM_PUBLISH, unique_code
 from xianyu_core.mtop import MtopClient
 
@@ -315,9 +315,9 @@ def choose(cards: list[dict[str, Any]], property_id: str, keys: list[str]) -> li
         values = data.get("valuesList") or []
         valid = {str(v.get("channelCatId" if is_cat else "valueId")) for v in values}
         if not keys or not set(keys) <= valid:
-            raise ValueError(f"「{data.get('propertyName')}」没有这个选项")
+            raise InvalidInput(f"「{data.get('propertyName')}」没有这个选项")
         if len(keys) > 1 and not _true(data.get("isMultiple")):
-            raise ValueError(f"「{data.get('propertyName')}」只能选一个")
+            raise InvalidInput(f"「{data.get('propertyName')}」只能选一个")
         new_values = []
         for value in values:
             key = str(value.get("channelCatId" if is_cat else "valueId"))
@@ -340,7 +340,7 @@ def choose(cards: list[dict[str, Any]], property_id: str, keys: list[str]) -> li
             )
         result.append({**card, "cardData": {**data, "valuesList": new_values}})
     if not found:
-        raise ValueError("没有这个属性，先重新推荐分类")
+        raise InvalidInput("没有这个属性，先重新推荐分类")
     return result
 
 
@@ -362,11 +362,11 @@ def address_from_poi(poi: dict[str, Any]) -> dict[str, Any]:
 
 def check_desc(desc: str) -> None:
     if not desc.strip():
-        raise ValueError("描述不能为空")
+        raise InvalidInput("描述不能为空")
     if len(desc) > MAX_DESC:
-        raise ValueError(f"描述最多 {MAX_DESC} 个字，现在超出 {len(desc) - MAX_DESC} 个字")
+        raise InvalidInput(f"描述最多 {MAX_DESC} 个字，现在超出 {len(desc) - MAX_DESC} 个字")
     if _EMOJI.search(desc):
-        raise ValueError("描述里不能有 emoji，网页端发布不让用")
+        raise InvalidInput("描述里不能有 emoji，网页端发布不让用")
 
 
 def check_listing(
@@ -381,24 +381,26 @@ def check_listing(
     """发布新商品和编辑已有商品都要过的检查，不请求平台。邮费在 post_fee 里查。"""
     check_desc(desc)
     if not 1 <= image_count <= MAX_IMAGES:
-        raise ValueError(f"图片要 1 到 {MAX_IMAGES} 张")
+        raise InvalidInput(f"图片要 1 到 {MAX_IMAGES} 张")
     if price_cent <= 0:
-        raise ValueError("售价要大于 0")
+        raise InvalidInput("售价要大于 0")
     if orig_price_cent is not None and orig_price_cent < 0:
-        raise ValueError("原价不能是负数")
+        raise InvalidInput("原价不能是负数")
     if not category.get("catId"):
-        raise ValueError("还没有分类，先推荐分类")
+        raise InvalidInput("还没有分类，先推荐分类")
     unsupported = unsupported_cards(cards)
     if unsupported:
-        raise ValueError(f"这个分类网页端不支持发布（要填{'、'.join(unsupported)}），去闲鱼 App 发")
+        raise InvalidInput(
+            f"这个分类网页端不支持发布（要填{'、'.join(unsupported)}），去闲鱼 App 发"
+        )
 
 
 def post_fee(post_mode: str, post_price_cent: int | None, take_self: bool) -> dict[str, Any]:
     """邮费的选法 → itemPostFeeDTO。"""
     if post_mode not in POST_MODES:
-        raise ValueError(f"不认识的邮费方式：{post_mode}")
+        raise InvalidInput(f"不认识的邮费方式：{post_mode}")
     if post_mode == "fixed" and not 0 < (post_price_cent or 0) <= MAX_POST_CENT:
-        raise ValueError("一口价邮费要大于 0、不超过 1000 元")
+        raise InvalidInput("一口价邮费要大于 0、不超过 1000 元")
     post = {**POST_MODES[post_mode], "onlyTakeSelf": take_self}
     if post_mode == "fixed":
         post["postPriceInCent"] = str(post_price_cent)

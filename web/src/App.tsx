@@ -1,25 +1,51 @@
+import { lazy } from "react"
 import { Navigate, Route, Routes } from "react-router"
 
 import { AppShell } from "@/components/app-shell"
 import { EmptyState } from "@/components/states"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
-import { AccountsPage } from "@/features/accounts/accounts-page"
-import { AgentPage } from "@/features/agent/agent-page"
-import { FeedbackPage } from "@/features/feedback/feedback-page"
 import { LoginPage } from "@/features/auth/login-page"
-import { ItemEditPage } from "@/features/items/item-edit-page"
-import { ItemsPage } from "@/features/items/items-page"
-import { MessagesPage } from "@/features/messages/messages-page"
-import { OrdersPage } from "@/features/orders/orders-page"
-import { PddPage } from "@/features/pdd/pdd-page"
-import { PublishPage } from "@/features/publish/publish-page"
-import { SearchPage } from "@/features/search/search-page"
-import { SourcesPage } from "@/features/sources/sources-page"
-import { TemplatesPage } from "@/features/templates/templates-page"
-import { AccountProvider } from "@/hooks/use-account"
+import { AccountProvider } from "@/hooks/account-provider"
 import { useAuth } from "@/hooks/use-auth"
 import { checkSession } from "@/lib/auth"
+
+const AccountsPage = lazy(() =>
+  import("@/features/accounts/accounts-page").then((m) => ({ default: m.AccountsPage })),
+)
+const AgentPage = lazy(() =>
+  import("@/features/agent/agent-page").then((m) => ({ default: m.AgentPage })),
+)
+const FeedbackPage = lazy(() =>
+  import("@/features/feedback/feedback-page").then((m) => ({ default: m.FeedbackPage })),
+)
+const ItemEditPage = lazy(() =>
+  import("@/features/items/item-edit-page").then((m) => ({ default: m.ItemEditPage })),
+)
+const ItemsPage = lazy(() =>
+  import("@/features/items/items-page").then((m) => ({ default: m.ItemsPage })),
+)
+const MessagesPage = lazy(() =>
+  import("@/features/messages/messages-page").then((m) => ({ default: m.MessagesPage })),
+)
+const OrdersPage = lazy(() =>
+  import("@/features/orders/orders-page").then((m) => ({ default: m.OrdersPage })),
+)
+const PddPage = lazy(() =>
+  import("@/features/pdd/pdd-page").then((m) => ({ default: m.PddPage })),
+)
+const PublishPage = lazy(() =>
+  import("@/features/publish/publish-page").then((m) => ({ default: m.PublishPage })),
+)
+const SearchPage = lazy(() =>
+  import("@/features/search/search-page").then((m) => ({ default: m.SearchPage })),
+)
+const SourcesPage = lazy(() =>
+  import("@/features/sources/sources-page").then((m) => ({ default: m.SourcesPage })),
+)
+const TemplatesPage = lazy(() =>
+  import("@/features/templates/templates-page").then((m) => ({ default: m.TemplatesPage })),
+)
 
 export default function App() {
   const auth = useAuth()

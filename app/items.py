@@ -25,7 +25,7 @@ from typing import Any, TypeVar
 
 from app.accounts import Accounts
 from app.db import Database, Row
-from xianyu_core.errors import WebUnsupportedError
+from xianyu_core.errors import InvalidInput, WebUnsupportedError
 from xianyu_core.item import ItemApi, ItemCard, ItemForm, cent_to_yuan
 
 T = TypeVar("T")
@@ -221,10 +221,10 @@ class ItemService:
         里面没有的那个留着本地原来的。格式不对、本地没有这个商品抛 ValueError。
         """
         if not isinstance(item, dict) or str(item.get("itemId", "")) != item_id:
-            raise ValueError("详情里的商品 ID 和要存的对不上")
+            raise InvalidInput("详情里的商品 ID 和要存的对不上")
         want, browse, collect = (_count(item.get(key)) for key in STAT_KEYS)
         if want is None and browse is None and collect is None:
-            raise ValueError("详情里没有想要、浏览、收藏数")
+            raise InvalidInput("详情里没有想要、浏览、收藏数")
         with self._db.transaction():
             row = self._db.execute(
                 "UPDATE items SET want_count = COALESCE(%s, want_count),"
@@ -234,7 +234,7 @@ class ItemService:
                 (want, browse, collect, time.time(), account_id, item_id),
             ).fetchone()
         if row is None:
-            raise ValueError(f"本地没有商品 {item_id}，先同步一次")
+            raise InvalidInput(f"本地没有商品 {item_id}，先同步一次")
         return ItemRecord.from_row(row)
 
     def history(self, account_id: str, item_id: str | None = None, limit: int = 50) -> list[ItemOp]:
@@ -260,7 +260,7 @@ class ItemService:
     ) -> int:
         """改售价（可同时改原价），返回改之前的售价。"""
         if price_cent <= 0:
-            raise ValueError("售价必须大于 0")
+            raise InvalidInput("售价必须大于 0")
         async with self._accounts.mtop(account_id) as mtop:
             api = ItemApi(mtop)
             detail = await api.edit_detail(item_id)

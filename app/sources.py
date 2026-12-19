@@ -11,7 +11,6 @@ import hashlib
 import json
 import logging
 import time
-from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 
@@ -19,9 +18,18 @@ import httpx
 
 from app.db import Database, Row
 from app.drafts import pick_images
-from app.images import MAX_BYTES, ImageStore, drop_unused
+from app.images import (
+    MAX_BYTES,
+    ImageStore,
+    drop_unused,
+    image_transaction,
+    publish_images,
+    stage_images,
+)
+from app.locks import KeyedLocks
 from app.source_parsers import Detection, SourceImage, detect, parse
 from app.webpage import fetch, public_client
+from xianyu_core.errors import InvalidInput
 from xianyu_core.publish import MAX_IMAGES
 
 log = logging.getLogger(__name__)
@@ -76,7 +84,16 @@ class SourceService:
         self._db = db
         self._images = images
         self._transport = transport
-        self._locks: defaultdict[tuple[int, str], asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._locks: KeyedLocks[tuple[int, str]] = KeyedLocks()
+
+    def by_ids(self, user_id: int, ids: set[str]) -> dict[str, Source]:
+        if not ids:
+            return {}
+        rows = self._db.execute(
+            f"SELECT {COLUMNS} FROM third_party_sources WHERE user_id=%s AND source_id=ANY(%s)",
+            (user_id, list(ids)),
+        )
+        return {row["source_id"]: Source.from_row(row) for row in rows}
 
     def list(self, user_id: int) -> list[Source]:
         rows = self._db.execute(
@@ -108,7 +125,7 @@ class SourceService:
             async with self.client() as client:
                 return await detect(client, url)
         except httpx.HTTPError as exc:
-            raise ValueError("打不开这个链接，请检查链接或稍后重试") from exc
+            raise InvalidInput("打不开这个链接，请检查链接或稍后重试") from exc
 
     async def ingest(
         self, user_id: int, url: str, parser: str | None = None
@@ -121,7 +138,7 @@ class SourceService:
                     client, detection, None if parser in (None, "", "auto") else parser
                 )
         except httpx.HTTPError as exc:
-            raise ValueError("读取货源网页失败，请检查链接或稍后重试") from exc
+            raise InvalidInput("读取货源网页失败，请检查链接或稍后重试") from exc
         source = Source(
             hashlib.sha256(parsed.url.encode()).hexdigest()[:32],
             parsed.url,
@@ -191,26 +208,36 @@ class SourceService:
 
     async def _download(self, user_id: int, source: Source) -> Source:
         gate = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
-        async with self.client() as client:
+        with stage_images(self._images) as staged:
+            async with self.client() as client:
 
-            async def download(img: SourceImage):
-                if img.sha:
-                    return
-                async with gate:
-                    try:
-                        image = await fetch(
-                            client, img.url, kind="image", max_bytes=MAX_BYTES, referer=source.url
-                        )
-                        stored = await asyncio.to_thread(self._images.save, image.data or b"")
-                    except (httpx.HTTPError, ValueError, OSError) as exc:
-                        # 超时类异常没有文字，记下类型才看得出是慢还是被拒
-                        log.warning("下载第三方货源图片失败 %s：%r", img.url, exc)
+                async def download(img: SourceImage):
+                    if img.sha:
                         return
-                    img.sha, img.width, img.height = stored.sha, stored.width, stored.height
+                    async with gate:
+                        try:
+                            image = await fetch(
+                                client,
+                                img.url,
+                                kind="image",
+                                max_bytes=MAX_BYTES,
+                                referer=source.url,
+                            )
+                            stored = await staged.save_async(image.data or b"")
+                        except (httpx.HTTPError, ValueError, OSError) as exc:
+                            # 超时类异常没有文字，记下类型才看得出是慢还是被拒
+                            log.warning("下载第三方货源图片失败 %s：%r", img.url, exc)
+                            return
+                        img.sha, img.width, img.height = stored.sha, stored.width, stored.height
 
-            await asyncio.gather(*(download(img) for img in source.images))
-        self._db.execute(
-            "UPDATE third_party_sources SET images = %s WHERE user_id = %s AND source_id = %s",
-            (source.images_json(), user_id, source.source_id),
-        )
+                await asyncio.gather(*(download(img) for img in source.images))
+            with image_transaction(self._db):
+                updated = self._db.execute(
+                    "UPDATE third_party_sources SET images = %s"
+                    " WHERE user_id = %s AND source_id = %s",
+                    (source.images_json(), user_id, source.source_id),
+                )
+                if not updated.rowcount:
+                    raise SourceNotFoundError(f"找不到货源 {source.source_id}")
+                publish_images(staged, self._images)
         return source

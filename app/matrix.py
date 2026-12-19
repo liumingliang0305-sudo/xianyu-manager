@@ -21,6 +21,7 @@ import httpx
 from app.accounts import Accounts
 from app.db import Database, Row
 from xianyu_core import XianyuError
+from xianyu_core.errors import InvalidInput
 from xianyu_core.order import SOLD, TO_SHIP
 from xianyu_core.profile import Profile, fetch_profile
 
@@ -64,7 +65,7 @@ ZERO = AccountStats(0, 0, 0)
 def normalize_remark(text: str) -> str:
     remark = " ".join(text.split())
     if len(remark) > MAX_REMARK:
-        raise ValueError(f"备注最多 {MAX_REMARK} 个字")
+        raise InvalidInput(f"备注最多 {MAX_REMARK} 个字")
     return remark
 
 

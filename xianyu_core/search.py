@@ -15,6 +15,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from xianyu_core.constants import WEB_HOST
+from xianyu_core.errors import InvalidInput
 from xianyu_core.item import cent_to_yuan, yuan_to_cent
 from xianyu_core.mtop import MtopClient
 
@@ -68,19 +69,19 @@ class SearchQuery:
     def check(self) -> None:
         """条件不对时抛 ValueError。"""
         if not self.keyword.strip():
-            raise ValueError("搜索词不能为空")
+            raise InvalidInput("搜索词不能为空")
         if self.sort and self.sort not in SORTS:
-            raise ValueError(f"不认识的排序：{self.sort}")
+            raise InvalidInput(f"不认识的排序：{self.sort}")
         if self.publish_days is not None and self.publish_days not in PUBLISH_DAYS:
-            raise ValueError(f"发布天数只能是 {'、'.join(map(str, PUBLISH_DAYS))}")
+            raise InvalidInput(f"发布天数只能是 {'、'.join(map(str, PUBLISH_DAYS))}")
         unknown = [f for f in self.filters if f not in QUICK_FILTERS]
         if unknown:
-            raise ValueError(f"不认识的筛选：{'、'.join(unknown)}")
+            raise InvalidInput(f"不认识的筛选：{'、'.join(unknown)}")
         low, high = self.price_min_cent, self.price_max_cent
         if (low is not None and low < 0) or (high is not None and high < 0):
-            raise ValueError("价格不能是负数")
+            raise InvalidInput("价格不能是负数")
         if low and high and low > high:
-            raise ValueError("最低价不能高于最高价")
+            raise InvalidInput("最低价不能高于最高价")
 
 
 def build_payload(query: SearchQuery, page: int = 1) -> dict[str, Any]:
@@ -187,7 +188,7 @@ class SearchApi:
     async def search(self, query: SearchQuery, page: int = 1) -> SearchPage:
         query.check()
         if not 1 <= page <= MAX_PAGES:
-            raise ValueError(f"页码要在 1 到 {MAX_PAGES} 之间")
+            raise InvalidInput(f"页码要在 1 到 {MAX_PAGES} 之间")
         data = await self._mtop.call(SEARCH_API, build_payload(query, page), spm_cnt=SPM_SEARCH)
         info = data.get("resultInfo") or {}
         control = info.get("searchResControlFields") or {}
