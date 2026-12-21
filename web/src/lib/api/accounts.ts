@@ -92,26 +92,41 @@ export interface LoginImport {
 
 export const accountsApi = {
   /** 用户名密码登录，成功后记下访问令牌 */
-  signIn: (username: string, password: string) =>
+  signIn: (username: string, password: string, code: string) =>
     request<AuthSession>(
       "/auth/login",
-      { method: "POST", body: JSON.stringify({ username, password }) },
+      { method: "POST", body: JSON.stringify({ username, password, code }) },
       { auth: false },
     ).then(acceptSession),
 
   /** 改密码：别处的登录全部作废，这个页面换一套新令牌 */
-  changePassword: (oldPassword: string, newPassword: string) =>
+  changePassword: (oldPassword: string, newPassword: string, code: string) =>
     request<AuthSession>("/auth/password", {
       method: "POST",
-      body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+      body: JSON.stringify({ old_password: oldPassword, new_password: newPassword, code }),
     }).then(acceptSession),
 
-  /** 生成过插件令牌没有（令牌本身只在生成时给一次） */
-  pluginToken: () => request<{ created_at: number | null }>("/auth/plugin-token"),
+  setupTotp: (password: string) =>
+    request<{ qr: string; secret: string; ticket: string }>("/auth/totp/setup", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+
+  confirmTotp: async (ticket: string, code: string) => {
+    const { recovery_code, ...session } = await request<AuthSession & { recovery_code: string }>(
+      "/auth/totp/confirm",
+      { method: "POST", body: JSON.stringify({ ticket, code }) },
+    )
+    acceptSession(session)
+    return recovery_code
+  },
+
+  /** 令牌本身只在生成时给一次，这里仅返回签发和到期时间（秒） */
+  pluginToken: () => request<{ created_at: number | null; expires_at: number | null }>("/auth/plugin-token"),
 
   /** 生成浏览器插件用的令牌，之前的作废 */
   newPluginToken: () =>
-    request<{ token: string; created_at: number }>("/auth/plugin-token", { method: "POST" }),
+    request<{ token: string; created_at: number; expires_at: number }>("/auth/plugin-token", { method: "POST" }),
 
   dropPluginToken: () => request<{ ok: true }>("/auth/plugin-token", { method: "DELETE" }),
 

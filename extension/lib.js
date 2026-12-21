@@ -35,9 +35,11 @@ export function cookieHeader(cookies) {
     .join("; ")
 }
 
-/** 登录的指纹：这几个 cookie 都没变就不用再推 */
-export function loginKey(cookies) {
-  return LOGIN_COOKIES.map((name) => cookies[name] ?? "").join("\n")
+/** 只用摘要判断登录是否变化，避免把会话 Cookie 复制到插件的本地存储。 */
+export async function loginKey(cookies) {
+  const values = LOGIN_COOKIES.map((name) => cookies[name] ?? "").join("\n")
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(values))
+  return btoa(String.fromCharCode(...new Uint8Array(digest)))
 }
 
 /**

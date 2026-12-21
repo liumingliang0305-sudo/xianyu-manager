@@ -7,7 +7,9 @@ import time
 
 import httpx
 import jwt
+import pyotp
 import pytest
+from argon2 import PasswordHasher
 from fakes import PASSWORD, UNB, add_user, sign_in
 from fastapi.testclient import TestClient
 
@@ -88,6 +90,174 @@ def test_too_many_wrong_passwords_locks_the_username(client, database_url):
         client.post("/api/auth/login", json={"username": "alice", "password": "wrong-password"})
     resp = client.post("/api/auth/login", json={"username": "alice", "password": PASSWORD})
     assert (resp.status_code, resp.json()["code"]) == (429, "too_many_attempts")
+
+
+@pytest.fixture
+def bound(client, database_url, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    add_user(database_url)
+    sign_in(client)
+    setup = client.post("/api/auth/totp/setup", json={"password": PASSWORD}).json()
+    otp = pyotp.TOTP(setup["secret"])
+    # 上一个时间步完成绑定，这一组留给登录。冻结时钟避免恰好跨过 30 秒。
+    body = {"ticket": setup["ticket"], "code": otp.at(now - 30)}
+    resp = client.post("/api/auth/totp/confirm", json=body)
+    assert resp.status_code == 200 and resp.headers["cache-control"] == "no-store"
+    client.headers["authorization"] = f"Bearer {resp.json()['access_token']}"
+    return otp, resp.json()["recovery_code"]
+
+
+def test_totp_binding_checks_password_code_and_revokes_old_access(client, database_url, users):
+    user_id = add_user(database_url)
+    access = sign_in(client)
+    refresh = client.cookies["xym_refresh"]
+    plugin = client.post("/api/auth/plugin-token").json()["token"]
+    path = "/api/auth/totp/setup"
+    assert client.post(path, json={"password": "wrong"}).status_code == 401
+    setup = client.post(path, json={"password": PASSWORD})
+    assert setup.headers["cache-control"] == "no-store"
+    assert setup.json()["qr"].startswith("data:image/png;base64,")
+    secret = setup.json()["secret"]
+    body = {"ticket": setup.json()["ticket"], "code": "invalid"}
+    assert client.post("/api/auth/totp/confirm", json=body).status_code == 401
+    assert not users.get(user_id).totp_secret
+    body["code"] = pyotp.TOTP(secret).now()
+    result = client.post("/api/auth/totp/confirm", json=body).json()
+    assert result["user"]["totp_enabled"] and result["user"]["min_password"] == 8
+    assert secret not in users.get(user_id).totp_secret and secret not in str(result)
+    assert users.by_plugin_token(plugin) is None
+    assert users.use_refresh_token(refresh) is None
+    assert client.get("/api/accounts", headers=bearer(access)).status_code == 401
+    client.headers.update(bearer(result["access_token"]))
+    assert client.post(path, json={"password": PASSWORD}).status_code == 400
+    assert client.post("/api/auth/refresh").status_code == 200
+    # 刚用来绑定的验证码不能再登录
+    login = {"username": "tester", "password": PASSWORD, "code": body["code"]}
+    assert client.post("/api/auth/login", json=login).status_code == 401
+
+
+def test_totp_ticket_is_short_lived_and_user_specific(client, database_url, monkeypatch):
+    add_user(database_url)
+    add_user(database_url, "other")
+    sign_in(client)
+    data = client.post("/api/auth/totp/setup", json={"password": PASSWORD}).json()
+    body = {"ticket": data["ticket"], "code": pyotp.TOTP(data["secret"]).now()}
+    sign_in(client, "other")
+    assert client.post("/api/auth/totp/confirm", json=body).status_code == 400
+    sign_in(client)
+    later = time.time() + 601
+    monkeypatch.setattr(time, "time", lambda: later)
+    body["code"] = pyotp.TOTP(data["secret"]).now()
+    assert client.post("/api/auth/totp/confirm", json=body).status_code == 400
+
+
+def test_totp_requires_both_factors_and_prevents_reuse(bound, client):
+    otp, recovery = bound
+    login = "/api/auth/login"
+    client.cookies.clear()
+    body = {"username": "tester", "password": PASSWORD}
+    resp = client.post(login, json=body)
+    assert (resp.status_code, resp.json()["code"]) == (401, "totp_required")
+    for args in ({"password": "wrong", "code": otp.now()}, {"code": "invalid"}):
+        resp = client.post(login, json={**body, **args})
+        assert resp.status_code == 401 and "access_token" not in resp.json()
+    assert "xym_refresh" not in client.cookies
+    for code in (otp.now(), recovery):
+        wrong = {**body, "password": "wrong", "code": code}
+        assert client.post(login, json=wrong).status_code == 401
+        success = client.post(login, json={**body, "code": code})
+        assert success.status_code == 200 and success.json()["access_token"]
+        assert client.cookies["xym_refresh"] and "recovery_code" not in success.json()
+        client.cookies.clear()
+        assert client.post(login, json={**body, "code": code}).status_code == 401
+        assert "xym_refresh" not in client.cookies
+
+
+def test_wrong_totp_is_rate_limited_even_with_password_only_retries(bound, client):
+    otp, _ = bound
+    body = {"username": "tester", "password": PASSWORD}
+    wrong = next(f"{i:06}" for i in range(4) if not otp.verify(f"{i:06}", valid_window=1))
+    for _ in range(auth.MAX_FAILURES):
+        resp = client.post("/api/auth/login", json=body)
+        assert resp.json()["code"] == "totp_required"
+        resp = client.post("/api/auth/login", json={**body, "code": wrong})
+        assert resp.status_code == 401
+    resp = client.post("/api/auth/login", json={**body, "code": otp.now()})
+    assert resp.status_code == 429
+
+
+def test_force_totp_rejects_previous_sessions_and_allows_cli_binding(
+    client, database_url, accounts, monkeypatch
+):
+    add_user(database_url)
+    access = sign_in(client)
+    plugin = client.post("/api/auth/plugin-token").json()["token"]
+    monkeypatch.setenv("XYM_REQUIRE_TOTP", "1")
+    app = create_app(database_url=database_url, accounts_dir=accounts.root, web_dist=None)
+    with TestClient(app) as forced:
+        forced.cookies.update(client.cookies)
+        assert forced.post("/api/auth/refresh").status_code == 401
+        assert forced.get("/api/accounts", headers=bearer(access)).status_code == 401
+        assert forced.post("/api/login/import", json={}, headers=bearer(plugin)).status_code == 401
+        body = {"username": "tester", "password": PASSWORD}
+        assert forced.post("/api/auth/login", json=body).status_code == 401
+        now = int(time.time())
+        monkeypatch.setattr(time, "time", lambda: now)
+        secret = pyotp.random_base32()
+        otp = pyotp.TOTP(secret)
+        monkeypatch.setattr(pyotp, "random_base32", lambda: secret)
+        monkeypatch.setattr(cli.getpass, "getpass", lambda _: otp.at(now - 30))
+        assert cli.main(["--db", database_url, "users", "setup-totp", "tester"]) == 0
+        assert forced.post("/api/auth/login", json=body).status_code == 401
+        body["code"] = otp.now()
+        assert forced.post("/api/auth/login", json=body).status_code == 200
+        assert forced.post("/api/auth/refresh").status_code == 200
+
+
+def test_password_lengths_and_legacy_login(client, users, database, database_url, monkeypatch):
+    base = ["--db", database_url, "users"]
+    monkeypatch.setattr("sys.stdin", _Stdin("q" * 14 + "\n" + "x" * 15 + "\n" + "q" * 14 + "\n"))
+    assert cli.main([*base, "add", "tester"]) == 1
+    assert cli.main([*base, "add", "tester"]) == 0
+    assert cli.main([*base, "passwd", "tester"]) == 1
+    assert sign_in(client, password="x" * 15)
+    legacy = "shortold"
+    database.execute("UPDATE users SET password_hash = %s", (PasswordHasher().hash(legacy),))
+    assert sign_in(client, password=legacy)
+    for n in (14, 129, 15):
+        body = {"old_password": legacy, "new_password": "鱼" * n}
+        assert client.post("/api/auth/password", json=body).status_code == (200 if n == 15 else 400)
+    user = users.find("tester")
+    asyncio.run(users.set_password(user.id, "x" * 128))
+    assert sign_in(client, password="x" * 128)
+    resp = client.post("/api/auth/login", json={"username": "tester", "password": "x" * 129})
+    assert resp.status_code == 401
+
+
+def test_totp_password_change_checks_code_and_minimum(bound, client, users):
+    otp, _ = bound
+    with pytest.raises(ValueError, match="8～128"):
+        asyncio.run(users.set_password(users.find("tester").id, "q" * 7))
+    body = {"old_password": PASSWORD, "new_password": "q" * 8}
+    assert client.post("/api/auth/password", json=body).status_code == 401
+    body["code"] = otp.now()
+    assert client.post("/api/auth/password", json=body).status_code == 200
+    resp = client.post("/api/auth/login", json={"username": "tester", "password": "q" * 8})
+    assert resp.json()["code"] == "totp_required"
+
+
+def test_auth_validation_errors_do_not_echo_secrets(client, database_url):
+    add_user(database_url)
+    sign_in(client)
+    private = "do-not-reflect"
+    for route, body in (
+        ("/api/auth/login", {"password": private}),
+        ("/api/auth/totp/confirm", {"ticket": private}),
+        ("/api/login/import", {"cookie": [private]}),
+    ):
+        resp = client.post(route, json=body)
+        assert resp.status_code == 422 and private not in resp.text
 
 
 def test_too_many_wrong_passwords_from_one_ip(client, database_url):
@@ -178,7 +348,8 @@ def test_password_change_signs_out_everywhere_else(client, database_url):
     assert resp.status_code == 400
 
     resp = client.post(
-        "/api/auth/password", json={"old_password": PASSWORD, "new_password": "new-password"}
+        "/api/auth/password",
+        json={"old_password": PASSWORD, "new_password": "new-password-for-xym"},
     )
     assert resp.status_code == 200
     # 这个浏览器换了一套新令牌，接着能用
@@ -190,7 +361,7 @@ def test_password_change_signs_out_everywhere_else(client, database_url):
     assert client.get("/api/accounts", headers=bearer(other_access)).status_code == 401
     client.cookies.set("xym_refresh", other_refresh)
     assert client.post("/api/auth/refresh").status_code == 401
-    assert sign_in(client, password="new-password")
+    assert sign_in(client, password="new-password-for-xym")
 
 
 def test_disabled_user_is_locked_out(client, database_url, users):
@@ -205,6 +376,30 @@ def test_disabled_user_is_locked_out(client, database_url, users):
 
     users.set_disabled(user_id, False)
     assert sign_in(client)
+
+
+@pytest.mark.parametrize("action", ["web", "passwd", "disable"])
+def test_plugin_token_revoked_on_user_changes(client, users, database_url, monkeypatch, action):
+    user_id = add_user(database_url)
+    sign_in(client)
+    token = client.post("/api/auth/plugin-token").json()["token"]
+    assert users.by_plugin_token(token).id == user_id
+
+    base = ["--db", database_url, "users"]
+    if action == "web":
+        body = {"old_password": PASSWORD, "new_password": "updated-password-2026"}
+        assert client.post("/api/auth/password", json=body).status_code == 200
+    elif action == "passwd":
+        monkeypatch.setattr("sys.stdin", _Stdin("reset-password-2026\n"))
+        assert cli.main([*base, "passwd", "tester"]) == 0
+    else:
+        assert cli.main([*base, "disable", "tester"]) == 0
+        assert users.get(user_id).plugin_token_at is None
+        assert cli.main([*base, "enable", "tester"]) == 0
+    assert users.get(user_id).plugin_token_at is None
+    assert users.by_plugin_token(token) is None
+    resp = client.post("/api/login/import", json={"cookie": "cookie2=fake"}, headers=bearer(token))
+    assert (resp.status_code, resp.json()["code"]) == (401, "unauthenticated")
 
 
 def test_users_only_see_their_own_accounts(client, accounts, database_url):
@@ -263,7 +458,7 @@ def test_username_rules(users, name):
 def test_cli_first_user_takes_existing_accounts(accounts, database_url, monkeypatch):
     Credential(cookies={"unb": OTHER}).save(accounts.path(OTHER))
     base = ["--accounts", str(accounts.root), "--db", database_url]
-    monkeypatch.setattr("sys.stdin", _Stdin("first-password\nsecond-password\n"))
+    monkeypatch.setattr("sys.stdin", _Stdin("first-password-for-xym\nsecond-password-for-xym\n"))
     assert cli.main([*base, "users", "add", "Alice"]) == 0
     assert cli.main([*base, "users", "add", "bob"]) == 0
     assert cli.main([*base, "users", "add", "bob"]) == 1  # 重名

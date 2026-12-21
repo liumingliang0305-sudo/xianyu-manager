@@ -7,6 +7,8 @@ export interface AuthUser {
   username: string
   /** 管理员：看所有人的问题反馈、推到 GitHub */
   is_admin: boolean
+  totp_enabled: boolean
+  min_password: number
 }
 
 /** 登录成功、刷新、改密码都返回这个 */
@@ -62,7 +64,9 @@ export function acceptSession(session: AuthSession) {
   if (
     current?.id !== session.user.id ||
     current.username !== session.user.username ||
-    current.is_admin !== session.user.is_admin
+    current.is_admin !== session.user.is_admin ||
+    current.totp_enabled !== session.user.totp_enabled ||
+    current.min_password !== session.user.min_password
   ) {
     setState({ status: "signed-in", user: session.user })
   }

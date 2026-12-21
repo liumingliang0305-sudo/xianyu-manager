@@ -13,6 +13,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from argon2 import PasswordHasher
+from cryptography.fernet import Fernet
 from fakes import UNB, FakePlatform
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -75,10 +76,19 @@ def database(database_url):
 
 
 @pytest.fixture(autouse=True)
+def credential_key(monkeypatch):
+    """模拟凭证只用本用例的随机密钥，绝不使用服务的密钥。"""
+    key = Fernet.generate_key().decode()
+    monkeypatch.setenv("XYM_CREDENTIAL_KEY", key)
+    return key
+
+
+@pytest.fixture(autouse=True)
 def auth_key(tmp_path, monkeypatch):
     """访问令牌的签名密钥放在临时目录里，不碰 data/auth.key。"""
     path = tmp_path / "auth.key"
     monkeypatch.setattr(auth, "KEY_PATH", path)
+    monkeypatch.delenv("XYM_REQUIRE_TOTP", raising=False)
     return path
 
 

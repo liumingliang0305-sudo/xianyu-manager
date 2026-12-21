@@ -4,17 +4,20 @@
 
 ## 改前端
 
-前端在 [web/](../web/)：Vite + React + TypeScript + Tailwind + shadcn/ui。用 pnpm，版本固定在 `web/package.json` 的 `packageManager` 里；
-没装过的话先运行一次 `corepack enable pnpm`（Node 自带的 corepack 会按这个版本下载 pnpm）。
+前端在 [web/](../web/)，用 Vite + React + TypeScript + Tailwind + shadcn/ui。
+React Router 要求 Node.js 22.22.0 及以上，推荐和 CI 一样用 Node.js 24。
+运行一次 `corepack enable pnpm`，再用 `(cd web && pnpm install --frozen-lockfile)` 按锁文件安装依赖。
+在 `web/` 目录里启动 pnpm，Corepack 才能读到 `web/package.json` 指定的版本。
 
-开两个终端，一个跑接口，一个跑 Vite 开发服务器（改代码自动刷新，`/api` 会转给 8000 端口），打开 http://localhost:5173 ：
+开两个终端，一个跑接口，一个跑 Vite 开发服务器。打开 http://127.0.0.1:5173 ，改代码自动刷新，`/api` 会转给 8000 端口。
+开发服务器只在本机使用。正式发版运行 `(cd web && pnpm build)`，由后台托管 `web/dist` 里的静态文件。
 
 ```bash
 uv run xym serve
 ```
 
 ```bash
-pnpm -C web dev
+cd web && pnpm dev
 ```
 
 页面的样式和结构按 [design.md](design.md)（颜色、字号、列表页结构、状态标签、空和出错状态），
@@ -26,12 +29,14 @@ pnpm -C web dev
 uv run ruff check .
 uv run ruff format --check .
 uv run pytest                  # 用到数据库的连 docker 里的 xianyu_test 库，没有会自动建
-pnpm -C web lint
-pnpm -C web build
+node --test extension/*.test.mjs
+(cd web && pnpm lint && pnpm build)
 ```
 
 测试用 `httpx.MockTransport` 模拟平台，不连网。每个 PR 和推到 main 的提交，GitHub Actions 会跑一遍同样的检查
 （[.github/workflows/ci.yml](../.github/workflows/ci.yml)），后端连一个 PostgreSQL 16 服务容器。
+
+更新前端依赖后，再运行 `(cd web && pnpm audit)` 检查锁文件中的版本是否命中已知安全公告。
 
 ## 改表结构
 
@@ -85,6 +90,7 @@ app/             业务层：只通过 xianyu_core 和闲鱼通信
   schema.py        表结构；Alembic 从这里生成迁移
   users.py         管理后台的用户：密码（argon2id）、刷新令牌、插件令牌、闲鱼账号归属
   auth.py          登录鉴权：访问令牌（JWT）、签名密钥、输错密码限次
+  totp.py          绑定验证器、动态验证码和一次性恢复码
   accounts.py      账号（data/accounts/<unb>.json），用完把续期的 cookie 写回，顺手记下登录态
   login.py         登录闲鱼：扫码（后台任务跑 QRLogin，前端轮询进度，每个用户同一时间只有一张码）和导入浏览器的 Cookie
   keepalive.py     定时确认登录态：每 30 分钟查一次，会话过期就免密续期，失效的只在续期有希望时再试

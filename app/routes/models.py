@@ -8,11 +8,22 @@ from pydantic import BaseModel
 class SignInIn(BaseModel):
     username: str
     password: str
+    code: str = ""
+
+
+class TotpSetupIn(BaseModel):
+    password: str
+
+
+class TotpConfirmIn(BaseModel):
+    ticket: str
+    code: str
 
 
 class PasswordIn(BaseModel):
     old_password: str
     new_password: str
+    code: str = ""
 
 
 class PriceIn(BaseModel):

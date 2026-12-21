@@ -65,6 +65,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -74,6 +75,8 @@ import httpx
 import psycopg
 import websockets
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -92,6 +95,7 @@ from app.auth import (
     LoginLimiter,
     NotSignedInError,
     TooManyAttemptsError,
+    TotpRequiredError,
 )
 from app.autosync import ITEMS, AutoSync
 from app.drafts import DraftNotFoundError, DraftService
@@ -176,8 +180,9 @@ from app.routes.streams import sse_events as sse_events
 from app.search import SearchService
 from app.sources import SourceNotFoundError, SourceService
 from app.stash import StashNotFoundError, StashService
+from app.totp import Totp
 from app.users import AccountTakenError, Users
-from xianyu_core.credential import Credential
+from xianyu_core.credential import Credential, CredentialStoreError, check_credential_files
 from xianyu_core.errors import (
     AuthRequiredError,
     CircuitOpenError,
@@ -225,8 +230,10 @@ SECURITY_HEADERS = [
 ERRORS: list[tuple[type[Exception], int, str]] = [
     (NotSignedInError, 401, "unauthenticated"),
     (LoginFailedError, 401, "login_failed"),
+    (TotpRequiredError, 401, "totp_required"),
     (TooManyAttemptsError, 429, "too_many_attempts"),
     (AccountTakenError, 409, "account_taken"),
+    (CredentialStoreError, 503, "credential_store_error"),
     (PriceGuardError, 409, "price_guard"),
     (AccountNotFoundError, 404, "account_not_found"),
     (DraftNotFoundError, 404, "draft_not_found"),
@@ -299,12 +306,17 @@ def create_app(
     没有时反馈照样能提交、处理，只是推不了（见 app/feedback.py）。
     """
     accounts = Accounts(accounts_dir, transport=transport, guard=guard or make_guard())
+    check_credential_files(accounts.credential_files())
     # 启动时固定版本，不能每次读磁盘：部署复制了新代码但旧进程仍在时，健康检查要能区分。
     revision = REVISION_FILE.read_text().strip() if REVISION_FILE.is_file() else ""
     searcher = SearchService(accounts)
     places = PlaceSearch(amap_key, transport=transport)
     locks: KeyedLocks[str] = KeyedLocks()
-    tokens = AccessTokens(auth.load_key(auth_key or auth.KEY_PATH))
+    key_path = Path(auth_key or auth.KEY_PATH)
+    tokens = AccessTokens(auth.load_key(key_path))
+    require_totp = os.environ.get("XYM_REQUIRE_TOTP", "0")
+    if require_totp not in ("0", "1"):
+        raise ValueError("XYM_REQUIRE_TOTP 只能是 0 或 1")
     limiter = LoginLimiter()
     ip_limiter = LoginLimiter(max_failures=MAX_FAILURES_PER_IP)
 
@@ -323,6 +335,7 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         conn = db.connect(database_url)
         app.state.users = Users(conn)
+        app.state.totp = Totp(conn, key_path.with_name("totp.key"))
         app.state.matrix = AccountMatrix(conn, accounts)
         app.state.items = ItemService(conn, accounts, interval=interval)
         app.state.orders = OrderService(conn, accounts, interval=interval)
@@ -422,6 +435,13 @@ def create_app(
     )
     app.add_middleware(SecurityHeaders)
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # 默认 422 会带上输入内容，认证和导入接口不能回显密码、验证码或 Cookie。
+        if request.url.path.startswith(("/api/auth/", "/api/login/import")):
+            return JSONResponse({"code": "invalid", "message": "请检查输入格式"}, status_code=422)
+        return await request_validation_exception_handler(request, exc)
+
     for exc_type, status, code in ERRORS:
         app.add_exception_handler(exc_type, _error_handler(status, code))
 
@@ -431,6 +451,7 @@ def create_app(
     app.state.places = places
     app.state.limiter = limiter
     app.state.ip_limiter = ip_limiter
+    app.state.require_totp = require_totp == "1"
     app.state.revision = revision
     app.state.tokens = tokens
     app.state.logins = logins

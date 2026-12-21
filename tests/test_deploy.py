@@ -69,6 +69,10 @@ def remote_deploy(tmp_path):
         "if name == 'rsync': os.execv(os.environ['REAL_RSYNC'], [name, *sys.argv[1:]])\n"
         "if name == 'flock' and os.environ.get('LOCK_BUSY'): sys.exit(1)\n"
         "if name == 'uv' and os.environ.get('FAIL_SYNC'): sys.exit(1)\n"
+        "if name == 'xym':\n"
+        "    assert sys.argv[1:] == ['credentials', 'migrate']\n"
+        "    assert os.environ['XYM_CREDENTIAL_KEY'] == 'mock-key'\n"
+        "    if os.environ.get('FAIL_CREDENTIALS'): sys.exit(1)\n"
         "if name == 'curl': print(json.dumps({'ok': True, 'revision': os.environ['HEALTH_REV']}))\n"
         "if name == 'runuser':\n"
         "    command = sys.argv[sys.argv.index('--') + 1:]\n"
@@ -78,14 +82,17 @@ def remote_deploy(tmp_path):
     for name in ("systemctl", "uv", "curl", "flock", "runuser", "id", "sleep", "journalctl"):
         (commands / name).symlink_to(mock)
     (app / ".venv" / "bin" / "alembic").symlink_to(mock)
+    (app / ".venv" / "bin" / "xym").symlink_to(mock)
     env_file = tmp_path / "xym.env"
-    env_file.write_text("")
+    env_file.write_text("XYM_CREDENTIAL_KEY=mock-key\n")
     remote = DEPLOY_SCRIPT.read_text().split("<<'REMOTE'\n", 1)[1].split("\nREMOTE\n", 1)[0]
     remote = remote.replace("/etc/xym.env", str(env_file)).replace(
         "/run/lock/xianyu-manager-deploy.lock", str(tmp_path / "deploy.lock")
     )
 
     def run(**overrides):
+        if overrides.get("MISSING_KEY"):
+            env_file.write_text("")
         env = (
             os.environ
             | {
@@ -118,10 +125,10 @@ def test_deploy_preserves_data_and_environment_and_checks_exact_revision(remote_
     assert (app / ".venv" / "bin" / "python").exists()
     assert not (app / "old-file").exists()
     assert (app / "web" / "dist" / "index.html").read_text() == "新版本"
-    assert calls.index("uv") < calls.index("alembic") < calls.index("curl")
+    assert calls.index("uv") < calls.index("xym") < calls.index("alembic") < calls.index("curl")
 
 
-@pytest.mark.parametrize("failure", ["LOCK_BUSY", "FAIL_SYNC"])
+@pytest.mark.parametrize("failure", ["LOCK_BUSY", "MISSING_KEY", "FAIL_SYNC", "FAIL_CREDENTIALS"])
 def test_deploy_failures_do_not_report_success_or_run_later_steps(remote_deploy, failure):
     run, app, _ = remote_deploy
     result, calls = run(**{failure: "1"})
@@ -129,8 +136,9 @@ def test_deploy_failures_do_not_report_success_or_run_later_steps(remote_deploy,
     assert "健康检查通过" not in result.stdout
     assert "alembic" not in calls and "curl" not in calls
     assert (app / "data" / "keep").exists()
-    if failure == "LOCK_BUSY":
+    if failure in ("LOCK_BUSY", "MISSING_KEY"):
         assert "rsync" not in calls and (app / "old-file").exists()
+        assert "systemctl" not in calls
 
 
 def test_deploy_rejects_healthy_process_from_a_different_revision(remote_deploy):

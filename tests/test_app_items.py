@@ -104,9 +104,9 @@ def test_save_stats_records_when_counts_were_fetched(service, platform, monkeypa
     run(service.sync(UNB))
     assert service.get(UNB, "1001").stats_at is None  # 没拿过
 
-    monkeypatch.setattr("app.items.time.time", lambda: 1_800_000_000.0)
-    assert service.save_stats(UNB, "1001", stats_item()).stats_at == 1_800_000_000.0
-    monkeypatch.undo()
+    with monkeypatch.context() as clock:
+        clock.setattr("app.items.time.time", lambda: 1_800_000_000.0)
+        assert service.save_stats(UNB, "1001", stats_item()).stats_at == 1_800_000_000.0
 
     run(service.sync(UNB))
     assert service.get(UNB, "1001").stats_at == 1_800_000_000.0

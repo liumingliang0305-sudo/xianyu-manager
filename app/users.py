@@ -15,7 +15,7 @@ import hashlib
 import re
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
@@ -28,7 +28,10 @@ REFRESH_IDLE = 7 * 24 * 3600.0
 REFRESH_MAX_AGE = 30 * 24 * 3600.0
 # 插件令牌带个前缀，接口一看就知道是插件令牌、不是访问令牌
 PLUGIN_TOKEN_PREFIX = "xymp_"
-MIN_PASSWORD = 8
+# 从生成时起算，使用时不续期，升级前签发的令牌也按原生成时间算
+PLUGIN_TOKEN_MAX_AGE = 30 * 24 * 3600.0
+MIN_PASSWORD = 15
+MIN_PASSWORD_WITH_TOTP = 8
 MAX_PASSWORD = 128
 
 _USERNAME = re.compile(r"[\w.-]{2,32}")
@@ -51,6 +54,11 @@ class User:
     is_admin: bool  # 管理员：看所有人的问题反馈、推到 GitHub
     created_at: float
     plugin_token_at: float | None  # 插件令牌生成的时间，没有是 None
+    totp_secret: str | None = field(repr=False)  # 密文
+
+    @property
+    def min_password(self) -> int:
+        return MIN_PASSWORD_WITH_TOTP if self.totp_secret else MIN_PASSWORD
 
     @classmethod
     def from_row(cls, row: Row) -> User:
@@ -65,9 +73,9 @@ def normalize_username(text: str) -> str:
     return name
 
 
-def check_password_rule(password: str) -> None:
-    if not MIN_PASSWORD <= len(password) <= MAX_PASSWORD:
-        raise InvalidInput(f"密码要 {MIN_PASSWORD}～{MAX_PASSWORD} 位")
+def check_password_rule(password: str, minimum: int = MIN_PASSWORD) -> None:
+    if not minimum <= len(password) <= MAX_PASSWORD:
+        raise InvalidInput(f"密码要 {minimum}～{MAX_PASSWORD} 位")
 
 
 def _digest(token: str) -> str:
@@ -126,7 +134,9 @@ class Users:
             "SELECT * FROM users WHERE username = %s", (username.strip().lower(),)
         ).fetchone()
         password_hash = row["password_hash"] if row else None
-        if not await asyncio.to_thread(_verify, password_hash, password[:MAX_PASSWORD]):
+        if len(password) > MAX_PASSWORD or not await asyncio.to_thread(
+            _verify, password_hash, password
+        ):
             return None
         if row["disabled"]:
             return None
@@ -138,12 +148,16 @@ class Users:
         return User.from_row(row)
 
     async def set_password(self, user_id: int, password: str) -> User:
-        """改密码。这个用户别处的登录全部作废：访问令牌立即失效，刷新令牌删掉。"""
-        check_password_rule(password)
+        """改密码时撤销所有访问令牌、刷新令牌和插件令牌。"""
+        user = self.get(user_id)
+        if user is None:
+            raise InvalidInput("用户不存在")
+        check_password_rule(password, user.min_password)
         password_hash = await asyncio.to_thread(_hasher.hash, password)
         with self._db.transaction():
             row = self._db.execute(
-                "UPDATE users SET password_hash = %s, token_version = token_version + 1"
+                "UPDATE users SET password_hash = %s, token_version = token_version + 1,"
+                " plugin_token_hash = NULL, plugin_token_at = NULL"
                 " WHERE id = %s RETURNING *",
                 (password_hash, user_id),
             ).fetchone()
@@ -154,7 +168,8 @@ class Users:
         """停用：登录、刷新、插件令牌都不认了，已经发出去的访问令牌立即失效。恢复以后要重新登录。"""
         with self._db.transaction():
             self._db.execute(
-                "UPDATE users SET disabled = %s, token_version = token_version + 1 WHERE id = %s",
+                "UPDATE users SET disabled = %s, token_version = token_version + 1,"
+                " plugin_token_hash = NULL, plugin_token_at = NULL WHERE id = %s",
                 (disabled, user_id),
             )
             self._db.execute("DELETE FROM refresh_tokens WHERE user_id = %s", (user_id,))
@@ -195,7 +210,7 @@ class Users:
     def drop_refresh_token(self, token: str) -> None:
         self._db.execute("DELETE FROM refresh_tokens WHERE token_hash = %s", (_digest(token),))
 
-    # ---- 插件令牌：登录同步插件推登录时带上，只能用来推登录 ----
+    # ---- 插件令牌：只能同步闲鱼登录和导入拼多多商品 ----
 
     def new_plugin_token(self, user_id: int) -> tuple[str, float]:
         """生成新的插件令牌，旧的作废。令牌只在这时候拿得到，库里只存哈希。"""
@@ -217,7 +232,9 @@ class Users:
         if not token.startswith(PLUGIN_TOKEN_PREFIX):
             return None
         row = self._db.execute(
-            "SELECT * FROM users WHERE plugin_token_hash = %s AND NOT disabled", (_digest(token),)
+            "SELECT * FROM users WHERE plugin_token_hash = %s AND NOT disabled"
+            " AND plugin_token_at > %s",
+            (_digest(token), time.time() - PLUGIN_TOKEN_MAX_AGE),
         ).fetchone()
         return User.from_row(row) if row else None
 

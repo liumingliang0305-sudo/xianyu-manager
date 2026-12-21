@@ -157,7 +157,12 @@ async def current_user(request: Request) -> User:
     tokens = request.app.state.tokens
     user_id, version = tokens.verify(_bearer(request))
     user = users(request).get(user_id)
-    if user is None or user.disabled or user.token_version != version:
+    if (
+        user is None
+        or user.disabled
+        or user.token_version != version
+        or (request.app.state.require_totp and not user.totp_secret)
+    ):
         raise NotSignedInError("登录已经失效，重新登录")
     request.state.user = user
     return user
@@ -169,8 +174,8 @@ async def importing_user(request: Request) -> User:
     if not token.startswith(PLUGIN_TOKEN_PREFIX):
         return await current_user(request)
     user = users(request).by_plugin_token(token)
-    if user is None:
-        raise NotSignedInError("插件令牌不对或者已经作废，到管理后台重新生成")
+    if user is None or (request.app.state.require_totp and not user.totp_secret):
+        raise NotSignedInError("插件令牌已到期或无效，请到管理后台生成新令牌并重新绑定")
     request.state.user = user
     return user
 
@@ -213,7 +218,13 @@ def session(request: Request, response: Response, user: User, refresh: str) -> d
     return {
         "access_token": tokens.issue(user),
         "expires_in": tokens.ttl,
-        "user": {"id": user.id, "username": user.username, "is_admin": user.is_admin},
+        "user": {
+            "id": user.id,
+            "username": user.username,
+            "is_admin": user.is_admin,
+            "totp_enabled": bool(user.totp_secret),
+            "min_password": user.min_password,
+        },
     }
 
 

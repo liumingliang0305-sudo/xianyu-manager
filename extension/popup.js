@@ -49,7 +49,7 @@ function renderPdd(pddStatus, server) {
 
 function render({ status, pddStatus, server = DEFAULT_SERVER, token = "" }) {
   if (document.activeElement !== $("server")) $("server").value = server
-  if (document.activeElement !== $("token")) $("token").value = token
+  $("token").placeholder = token ? "已保存，粘贴新令牌即可替换" : "粘贴 xymp_ 开头的令牌进行绑定"
   renderPdd(pddStatus, server)
   if (!status) return
   const time = beijing(status.at)
@@ -101,7 +101,7 @@ $("token").addEventListener("change", async (event) => {
   const token = normalizeToken(event.target.value)
   $("token-error").hidden = token !== null
   if (!token) return
-  event.target.value = token
+  event.target.value = ""
   // 换了令牌马上推一次（推到哪个用户名下跟着变了）
   await chrome.storage.local.set({ token, lastKey: null })
   await chrome.runtime.sendMessage({ type: "sync" })

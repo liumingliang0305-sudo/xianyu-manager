@@ -1,10 +1,12 @@
-"""命令行：只剩启动管理后台和管理后台的用户，别的都在页面上做。
+"""命令行：启动管理后台、管理用户和维护本地数据。
 
 uv run xym serve [--port 8000]                  启动管理后台，只监听本机
+uv run xym credentials check|migrate            检查凭证或停服后将明文凭证加密
 uv run xym users add <用户名>                    建管理后台的用户（提示输入密码）
                                                 第一个用户是管理员，顺带接手已有的闲鱼账号
 uv run xym users list                           每个用户名下的闲鱼账号
 uv run xym users passwd <用户名>                 重设密码，这个用户已经登录的地方都要重新登录
+uv run xym users setup-totp <用户名>             首次绑定或更换验证器
 uv run xym users disable|enable <用户名>         停用 / 恢复
 uv run xym users admin <用户名> [--off]          设成管理员（看所有人的问题反馈、推到 GitHub）/ 取消
 
@@ -28,9 +30,9 @@ from typing import TYPE_CHECKING
 import psycopg
 from dotenv import load_dotenv
 
-from app import db
+from app import auth, db
 from app.accounts import DEFAULT_DIR, GUARD_PATH, Accounts, make_guard
-from app.users import Users, normalize_username
+from app.users import MAX_PASSWORD, MIN_PASSWORD, Users, normalize_username
 
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
@@ -49,25 +51,28 @@ def _read_password(prompt: str = "密码") -> str:
 
 
 async def run_users(args: argparse.Namespace) -> int:
-    users = Users(db.connect(args.db))
+    conn = db.connect(args.db)
+    users = Users(conn)
     if args.users_command == "list":
         rows = users.list()
         if not rows:
             print("还没有用户，用 xym users add <用户名> 建一个")
             return 0
-        print(f"{'用户':<16} {'状态':<4}  {'角色':<4}  闲鱼账号")
+        print(f"{'用户':<16} {'状态':<4}  {'角色':<4}  验证器  闲鱼账号")
         for user in rows:
             owned = ", ".join(sorted(users.account_ids(user.id))) or "-"
             state = "停用" if user.disabled else "正常"
             role = "管理员" if user.is_admin else "-"
-            print(f"{user.username:<16} {state:<4}  {role:<4}  {owned}")
+            totp_status = "已绑定" if user.totp_secret else "未绑定"
+            print(f"{user.username:<16} {state:<4}  {role:<4}  {totp_status}  {owned}")
         return 0
     if args.users_command == "add":
         name = normalize_username(args.username)
         if users.find(name):
             raise ValueError(f"用户 {name} 已经有了")
         first = not users.list()
-        user = await users.create(name, _read_password(), is_admin=first)
+        password = _read_password(f"密码（{MIN_PASSWORD}～{MAX_PASSWORD} 位）")
+        user = await users.create(name, password, is_admin=first)
         print(f"已建用户 {user.username}" + ("（管理员）" if first else ""))
         if first:
             # 有用户以前登录的闲鱼账号都没有归属，谁都看不到，交给第一个用户
@@ -82,14 +87,25 @@ async def run_users(args: argparse.Namespace) -> int:
     if user is None:
         raise ValueError(f"没有用户 {args.username}")
     if args.users_command == "passwd":
-        await users.set_password(user.id, _read_password("新密码"))
-        print(f"{user.username} 的密码改好了，已经登录的地方要重新登录")
+        password = _read_password(f"新密码（{user.min_password}～{MAX_PASSWORD} 位）")
+        await users.set_password(user.id, password)
+        print(f"{user.username} 的密码改好了，已登录的地方要重新登录，插件要重新绑定")
+    elif args.users_command == "setup-totp":
+        from app.totp import Totp
+
+        totp = Totp(conn, auth.KEY_PATH.with_name("totp.key"))
+        setup = totp.setup(user)
+        print(f"请核实 {user.username} 的身份，在验证器中添加以下基于时间的密钥（10 分钟内确认）")
+        print(setup["secret"])
+        code = getpass.getpass("输入新验证器的 6 位动态验证码，确认后旧授权全部作废：")
+        _, recovery = totp.bind(user, setup["ticket"], code.strip())
+        print(f"已绑定，请单独保管一次性恢复码（只显示这一次）\n{recovery}")
     elif args.users_command == "admin":
         users.set_admin(user.id, not args.off)
         print(f"已取消 {user.username} 的管理员" if args.off else f"{user.username} 现在是管理员")
     elif args.users_command == "disable":
         users.set_disabled(user.id, True)
-        print(f"已停用 {user.username}：登录不了，已经登录的地方马上失效，插件令牌也不认了")
+        print(f"已停用 {user.username}，已登录的地方马上失效，插件令牌已撤销")
     else:
         users.set_disabled(user.id, False)
         print(f"已恢复 {user.username}")
@@ -154,6 +170,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--guard", type=Path, default=GUARD_PATH, help="熔断状态文件")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    credentials = sub.add_parser("credentials", help="检查和迁移闲鱼登录凭证")
+    credentials.add_argument("action", choices=("check", "migrate"), help="迁移前请停服并备份")
+
     gc = sub.add_parser("image-gc", help="检查升级前遗留的孤儿图片")
     gc.add_argument("--images", type=Path, required=True, help="与所选数据库配套的图片目录")
     gc.add_argument("--apply", action="store_true", help="删除超过一天且没有引用的图片")
@@ -165,6 +184,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, help_text in (
         ("add", "建用户，提示输入密码；第一个用户顺带接手已有的闲鱼账号"),
         ("passwd", "重设密码"),
+        ("setup-totp", "绑定或更换验证器，确认后旧登录和插件令牌全部作废"),
         ("disable", "停用"),
         ("enable", "恢复停用的用户"),
     ):
@@ -182,7 +202,17 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.WARNING,
         format="%(levelname)s %(name)s: %(message)s",
     )
+    # 第三方库调试日志可能含 Cookie、Set-Cookie 等请求或响应头。
+    for name in ("httpcore", "httpx", "websockets"):
+        logging.getLogger(name).setLevel(logging.WARNING)
     try:
+        if args.command == "credentials":
+            from xianyu_core.credential import check_credential_files
+
+            paths = Accounts(args.accounts).credential_files()
+            count = check_credential_files(paths, migrate=args.action == "migrate")
+            print(f"已检查 {len(paths)} 份凭证，已加密迁移 {count} 份")
+            return 0
         if args.command == "image-gc":
             from app.images import ImageStore, collect_old_files
 
@@ -198,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "serve":
             return serve(args)
         return asyncio.run(run_users(args))
-    except ValueError as exc:
+    except (ValueError, auth.LoginFailedError) as exc:
         print(f"失败：{exc}", file=sys.stderr)
         return 1
     except (db.SchemaOutdatedError, psycopg.OperationalError) as exc:

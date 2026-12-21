@@ -40,7 +40,11 @@ class NotSignedInError(Exception):
 
 
 class LoginFailedError(Exception):
-    """用户名或密码不对。"""
+    """用户名、密码或动态验证码不对。"""
+
+
+class TotpRequiredError(Exception):
+    """密码已通过，等待第二步。此时不能清空失败次数。"""
 
 
 class TooManyAttemptsError(Exception):
@@ -48,7 +52,7 @@ class TooManyAttemptsError(Exception):
 
 
 def load_key(path: str | Path = KEY_PATH) -> bytes:
-    """签名密钥，没有就生成一个（32 字节，文件权限 0600）。"""
+    """从指定文件读密钥，没有就生成一个（32 字节，文件权限 0600）。"""
     path = Path(path)
     try:
         return bytes.fromhex(path.read_text(encoding="ascii").strip())
@@ -124,7 +128,7 @@ class LoginLimiter:
         while entry.failures and entry.failures[0] <= cutoff:
             entry.failures.popleft()
         if len(entry.failures) + entry.active >= self._max:
-            raise TooManyAttemptsError("密码尝试次数太多，请稍后再试")
+            raise TooManyAttemptsError("尝试次数太多，请稍后再试")
         entry.active += 1
         try:
             yield

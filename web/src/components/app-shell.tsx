@@ -17,6 +17,7 @@ import {
   QrCodeIcon,
   RefreshCwIcon,
   SearchIcon,
+  ShieldCheckIcon,
   ShoppingCartIcon,
   SquarePenIcon,
   SunIcon,
@@ -47,6 +48,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { PasswordDialog } from "@/features/auth/password-dialog"
 import { PluginTokenDialog } from "@/features/auth/plugin-token-dialog"
+import { TotpDialog } from "@/features/auth/totp-dialog"
 import { FeedbackDialog } from "@/features/feedback/feedback-dialog"
 import { useAccount } from "@/hooks/use-account"
 import { useUser } from "@/hooks/use-auth"
@@ -248,7 +250,7 @@ function AccountSwitcher({ onLogin, compact = false }: { onLogin: () => void; co
 /** 登录的用户：改密码、插件令牌、反馈问题、退出登录。放在侧栏底下，窄栏里是一个图标。 */
 function UserMenu({ compact = false }: { compact?: boolean }) {
   const { username, is_admin: isAdmin } = useUser()
-  const [dialog, setDialog] = useState<"password" | "plugin" | "feedback" | null>(null)
+  const [dialog, setDialog] = useState<"password" | "totp" | "plugin" | "feedback" | null>(null)
   // 在哪个页面点的反馈，一起交上去；在问题反馈页上点的不用记
   const [feedbackPage, setFeedbackPage] = useState("")
   const { pathname } = useLocation()
@@ -293,6 +295,10 @@ function UserMenu({ compact = false }: { compact?: boolean }) {
             <KeyRoundIcon />
             修改密码
           </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => setDialog("totp")}>
+            <ShieldCheckIcon />
+            两步验证
+          </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => setDialog("plugin")}>
             <PlugIcon />
             浏览器插件令牌
@@ -314,6 +320,7 @@ function UserMenu({ compact = false }: { compact?: boolean }) {
         </DropdownMenuContent>
       </DropdownMenu>
       {dialog === "password" && <PasswordDialog onClose={close} />}
+      {dialog === "totp" && <TotpDialog onClose={close} />}
       {dialog === "plugin" && <PluginTokenDialog onClose={close} />}
       {dialog === "feedback" && <FeedbackDialog page={feedbackPage} onClose={close} />}
     </>

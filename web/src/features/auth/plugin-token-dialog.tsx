@@ -1,6 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { CopyIcon, Loader2Icon, TriangleAlertIcon } from "lucide-react"
-import { useState } from "react"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
@@ -26,27 +25,28 @@ const KEY = ["plugin-token"]
  */
 export function PluginTokenDialog({ onClose }: { onClose: () => void }) {
   const queryClient = useQueryClient()
-  const info = useQuery({ queryKey: KEY, queryFn: api.pluginToken })
-  const [token, setToken] = useState<string | null>(null)
+  const info = useQuery({ queryKey: KEY, queryFn: api.pluginToken, gcTime: 0 })
   const create = useMutation({
     mutationFn: api.newPluginToken,
-    onSuccess: (result) => {
-      setToken(result.token)
-      queryClient.setQueryData(KEY, { created_at: result.created_at })
+    gcTime: 0,
+    onSuccess: ({ created_at, expires_at }) => {
+      queryClient.setQueryData(KEY, { created_at, expires_at })
     },
     onError: (error) => toast.error(errorMessage(error)),
   })
   const drop = useMutation({
     mutationFn: api.dropPluginToken,
     onSuccess: () => {
-      setToken(null)
-      queryClient.setQueryData(KEY, { created_at: null })
-      toast.success("插件令牌已作废，插件推不过来了")
+      queryClient.setQueryData(KEY, { created_at: null, expires_at: null })
+      toast.success("插件令牌已作废")
     },
     onError: (error) => toast.error(errorMessage(error)),
   })
 
-  const createdAt = info.data?.created_at ?? null
+  const token = create.data?.token
+  const createdAt = info.data?.created_at
+  const expiresAt = info.data?.expires_at
+  const expired = expiresAt != null && expiresAt <= info.dataUpdatedAt / 1000
   const copy = async () => {
     if (!token) return
     try {
@@ -96,9 +96,11 @@ export function PluginTokenDialog({ onClose }: { onClose: () => void }) {
   } else {
     status = (
       <p className="text-sm">
-        {createdAt
-          ? `${dateTime(createdAt)} 生成过一个。令牌只在生成时显示，忘了就重新生成，旧的会作废。`
-          : "还没有生成过。"}
+        {expired
+          ? "令牌已到期，请重新生成并粘贴到插件中绑定。"
+          : createdAt != null
+            ? "令牌只在生成时显示。重新生成后，旧令牌立即作废。"
+            : "目前没有插件令牌。"}
       </p>
     )
   }
@@ -109,16 +111,24 @@ export function PluginTokenDialog({ onClose }: { onClose: () => void }) {
         <DialogHeader>
           <DialogTitle>浏览器插件令牌</DialogTitle>
           <DialogDescription>
-            浏览器插件把闲鱼登录推过来、导入拼多多商品时用它。只能做这两件事，推过来的账号和商品归到你名下。
+            仅用于同步闲鱼登录和导入拼多多商品，数据归到你名下。令牌自生成起 30 天有效，升级前的令牌也从原生成时间算起。
           </DialogDescription>
         </DialogHeader>
+        {createdAt != null && expiresAt != null && (
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm tabular-nums">
+            <dt className="text-muted-foreground">生成时间</dt>
+            <dd>{dateTime(createdAt)}</dd>
+            <dt className="text-muted-foreground">到期时间</dt>
+            <dd className={expired ? "text-destructive" : undefined}>{dateTime(expiresAt)}</dd>
+          </dl>
+        )}
         {status}
         <DialogFooter>
-          {createdAt && !token && (
+          {createdAt != null && !token && (
             <Button
               type="button"
               variant="outline"
-              disabled={drop.isPending}
+              disabled={drop.isPending || create.isPending}
               onClick={() => drop.mutate()}
               className="text-destructive"
             >
@@ -132,11 +142,11 @@ export function PluginTokenDialog({ onClose }: { onClose: () => void }) {
           ) : (
             <Button
               type="button"
-              disabled={info.isPending || create.isPending}
+              disabled={info.isPending || drop.isPending || create.isPending}
               onClick={() => create.mutate()}
             >
               {create.isPending && <Loader2Icon className="animate-spin" />}
-              {createdAt ? "重新生成" : "生成令牌"}
+              {createdAt != null ? "重新生成" : "生成令牌"}
             </Button>
           )}
         </DialogFooter>

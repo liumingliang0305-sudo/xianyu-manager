@@ -1,5 +1,4 @@
 import asyncio
-import json
 
 import pytest
 from fakes import UNB, keep_login_cookies
@@ -21,7 +20,8 @@ def save_credential(accounts, **cookies):
 
 
 def stored_cookies(accounts):
-    return json.loads(accounts.path(UNB).read_text())["cookies"]
+    assert b"renewed" not in accounts.path(UNB).read_bytes()
+    return accounts.load(UNB).cookies
 
 
 def test_renewed_cookies_are_written_back(accounts, platform, database):

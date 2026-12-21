@@ -19,8 +19,15 @@ test("闲鱼 cookie 只认根域和子域，根域同名值优先", () => {
   assert.equal(cookieHeader(cookies), "cookie2=shared")
   assert.ok(isLoggedIn(cookies))
   assert.equal(isLoggedIn({ unb: "1" }), false)
-  assert.equal(loginKey(cookies), loginKey({ ...cookies, unrelated: "x" }))
-  assert.notEqual(loginKey(cookies), loginKey({ cookie2: "changed" }))
+})
+
+test("插件缓存登录摘要，保留去重能力且不保存 Cookie 原文", async () => {
+  const cookies = { unb: "42", cookie2: "example-session-value" }
+  const key = await loginKey(cookies)
+  assert.ok(!key.includes(cookies.cookie2))
+  assert.equal(atob(key).length, 32)
+  assert.equal(key, await loginKey({ ...cookies, unrelated: "x" }))
+  assert.notEqual(key, await loginKey({ ...cookies, cookie2: "changed" }))
 })
 
 test("后台地址规范化并生成浏览器权限", () => {

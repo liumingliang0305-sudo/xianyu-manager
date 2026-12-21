@@ -12,6 +12,7 @@ export default defineConfig({
     },
   },
   server: {
+    host: '127.0.0.1',
     // 开发时接口转给 uv run xym serve（默认 8000 端口）
     proxy: {
       '/api': 'http://127.0.0.1:8000',

@@ -13,7 +13,7 @@ from app import db
 from app.users import Users
 
 UNB = "42"
-PASSWORD = "test-password"
+PASSWORD = "test-password-for-xym"
 
 
 def add_user(database_url, username="tester", accounts=()):

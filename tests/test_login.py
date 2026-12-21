@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from app.api import create_app
 from xianyu_core.auth.qr_login import H5_TOKEN_API
-from xianyu_core.credential import Credential
+from xianyu_core.credential import Credential, CredentialStoreError
 from xianyu_core.guard import Guard
 
 QUERY = "/newlogin/qrcode/query.do"
@@ -170,6 +170,25 @@ def import_login(client, cookie):
     return client.post("/api/login/import", json={"cookie": cookie})
 
 
+def test_startup_checks_credential_key_before_starting_background_tasks(accounts_dir, monkeypatch):
+    monkeypatch.delenv("XYM_CREDENTIAL_KEY")
+    with pytest.raises(CredentialStoreError, match="XYM_CREDENTIAL_KEY"):
+        create_app(accounts_dir=accounts_dir, messages=True, auto_sync=True)
+
+
+def test_import_cannot_replace_unreadable_credential(client, accounts_dir, monkeypatch, caplog):
+    assert import_login(client, BROWSER_COOKIE).status_code == 200
+    path = accounts_dir / f"{UNB}.json"
+    before = path.read_bytes()
+    assert b"cookie2" not in before
+    monkeypatch.setenv("XYM_CREDENTIAL_KEY", "invalid-secret-key")
+    resp = import_login(client, f"unb={UNB}; cookie2=secret-value")
+    assert (resp.status_code, resp.json()["code"]) == (503, "credential_store_error")
+    assert "invalid-secret-key" not in resp.text + caplog.text
+    assert "secret-value" not in resp.text + caplog.text
+    assert path.read_bytes() == before
+
+
 def test_import_browser_login_with_keep_login(client, accounts_dir):
     resp = import_login(client, BROWSER_COOKIE)
     assert resp.status_code == 200
@@ -300,11 +319,18 @@ def test_import_of_someone_elses_account_is_refused(client, accounts_dir, platfo
     assert not (accounts_dir / f"{UNB}.json").exists()
 
 
-def test_plugin_token_can_only_push_logins(client, database_url):
-    assert client.get("/api/auth/plugin-token").json() == {"created_at": None}
-    token = client.post("/api/auth/plugin-token").json()["token"]
+def test_plugin_token_scope_rotation_and_revocation(client):
+    path = "/api/auth/plugin-token"
+    empty = {"created_at": None, "expires_at": None}
+    assert client.get(path).json() == empty
+    generated = client.post(path)
+    assert generated.headers["cache-control"] == "no-store"
+    issued = generated.json()
+    token = issued.pop("token")
     assert token.startswith("xymp_")
-    assert client.get("/api/auth/plugin-token").json()["created_at"] is not None
+    assert issued["expires_at"] == issued["created_at"] + 30 * 86400
+    # 再查询只有签发和到期时间，不回显令牌
+    assert client.get(path).json() == issued
 
     plugin = {"authorization": f"Bearer {token}"}
     resp = client.post("/api/login/import", json={"cookie": BROWSER_COOKIE}, headers=plugin)
@@ -313,8 +339,39 @@ def test_plugin_token_can_only_push_logins(client, database_url):
     assert [a["id"] for a in client.get("/api/accounts").json()["accounts"]] == [UNB]
     # 插件令牌别的接口都不认
     assert client.get("/api/accounts", headers=plugin).status_code == 401
+    assert client.post(path, headers=plugin).status_code == 401
+    assert client.delete(path, headers=plugin).status_code == 401
 
-    client.post("/api/auth/plugin-token")  # 重新生成，旧的作废
+    fresh = client.post(path).json()["token"]  # 重新生成，旧的作废
     resp = client.post("/api/login/import", json={"cookie": BROWSER_COOKIE}, headers=plugin)
     assert (resp.status_code, resp.json()["code"]) == (401, "unauthenticated")
-    assert "插件令牌" in resp.json()["message"]
+    assert "重新绑定" in resp.json()["message"] and token not in resp.text
+    plugin = {"authorization": f"Bearer {fresh}"}
+    body = {"cookie": BROWSER_COOKIE}
+    assert client.post("/api/login/import", json=body, headers=plugin).status_code == 200
+    assert client.delete(path).status_code == 200
+    assert client.get(path).json() == empty
+    assert client.post("/api/login/import", json=body, headers=plugin).status_code == 401
+
+
+def test_plugin_token_expires_even_after_use(client, monkeypatch):
+    issued = client.post("/api/auth/plugin-token").json()
+    plugin = {"authorization": f"Bearer {issued['token']}"}
+    body = {"cookie": BROWSER_COOKIE}
+    monkeypatch.setattr(time, "time", lambda: issued["expires_at"] - 1)
+    assert client.post("/api/login/import", json=body, headers=plugin).status_code == 200
+    monkeypatch.setattr(time, "time", lambda: issued["expires_at"])
+    for url in ("/api/login/import", "/api/pdd/goods"):
+        resp = client.post(url, json=body, headers=plugin)
+        assert (resp.status_code, resp.json()["code"]) == (401, "unauthenticated")
+
+
+def test_old_plugin_token_uses_original_creation_time(client, database):
+    path = "/api/auth/plugin-token"
+    token = client.post(path).json()["token"]
+    plugin = {"authorization": f"Bearer {token}"}
+    for issued in (time.time() - 31 * 86400, None):
+        database.execute("UPDATE users SET plugin_token_at = %s", (issued,))
+        assert client.get(path).json()["created_at"] == issued
+        resp = client.post("/api/login/import", json={"cookie": BROWSER_COOKIE}, headers=plugin)
+        assert resp.status_code == 401

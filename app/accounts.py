@@ -70,10 +70,12 @@ class Accounts:
         self.guard = guard  # 不传就不限流、不熔断
         self._status: dict[str, LoginStatus] = {}
 
+    def credential_files(self) -> list[Path]:
+        """只处理账号凭证，跳过同目录的设备 ID 和锁文件。"""
+        return sorted(p for p in self.root.glob("*.json") if p.stem.isdigit())
+
     def ids(self) -> list[str]:
-        if not self.root.is_dir():
-            return []
-        return sorted(p.stem for p in self.root.glob("*.json") if p.stem.isdigit())
+        return [p.stem for p in self.credential_files()]
 
     def resolve(self, account_id: str | None) -> str:
         """没指定账号时，只有一个账号就用它，否则报错。"""
@@ -182,7 +184,7 @@ class Accounts:
         for account_id in self.ids():
             try:
                 saved = self.load(account_id)
-            except (OSError, ValueError):
+            except FileNotFoundError:
                 continue
             if session and saved.cookies.get("cookie2") == session:
                 return Credential(cookies={**credential.cookies, "unb": account_id}), False

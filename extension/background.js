@@ -40,6 +40,13 @@ async function setStatus(status) {
   await chrome.action.setBadgeBackgroundColor({ color: "#d93025" })
 }
 
+/** 只有后台明确拒绝插件令牌时才清掉它。闲鱼本身的登录过期也会返回 401。 */
+async function rejectToken(token) {
+  const saved = await chrome.storage.local.get("token")
+  if (saved.token === token) await chrome.storage.local.remove(["token", "lastKey"])
+  return "插件令牌已到期或无效。请到管理后台左下角的用户菜单生成新令牌，粘贴到下方重新绑定。"
+}
+
 /** 推一次。force 时不管登录指纹变没变（弹窗里的"立即同步"） */
 async function sync({ force = false } = {}) {
   const cookies = flattenCookies(await chrome.cookies.getAll({ domain: "goofish.com" }))
@@ -47,7 +54,7 @@ async function sync({ force = false } = {}) {
     await setStatus({ ok: false, message: "浏览器里没有登录闲鱼，先在 goofish.com 登录" })
     return
   }
-  const key = loginKey(cookies)
+  const key = await loginKey(cookies)
   const {
     lastKey,
     server = DEFAULT_SERVER,
@@ -96,7 +103,7 @@ async function sync({ force = false } = {}) {
   if (isFinalFailure(resp.status)) await chrome.storage.local.set({ lastKey: key })
   let message = body?.message ?? `管理后台返回 HTTP ${resp.status}`
   if (body?.code === "unauthenticated") {
-    message = "插件令牌不对或者已经作废，到管理后台用户菜单里重新生成，填到这里"
+    message = await rejectToken(token)
   } else if (resp.status === 401) {
     message = "浏览器里的闲鱼登录已经失效，打开 goofish.com 刷新一下（网页会自动续期），续上以后会再同步"
   }
@@ -160,7 +167,7 @@ async function importPdd(data) {
   if (!resp.ok) {
     let message = body?.message ?? `管理后台返回 HTTP ${resp.status}`
     if (body?.code === "unauthenticated") {
-      message = "插件令牌不对或者已经作废，到管理后台用户菜单里重新生成，填到下面"
+      message = await rejectToken(token)
     }
     await setPddStatus({ ok: false, title, message })
     return
@@ -299,7 +306,8 @@ chrome.runtime.onMessage.addListener((message, _sender, reply) => {
 })
 
 chrome.runtime.onInstalled.addListener(() => {
-  void sync({ force: true })
+  // 旧版指纹包含原始会话。即使当前未登录或后台连不上，升级时也要清掉。
+  void chrome.storage.local.remove("lastKey").then(() => sync({ force: true }))
   void registerBridge()
 })
 chrome.runtime.onStartup.addListener(() => {

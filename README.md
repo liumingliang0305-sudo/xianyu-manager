@@ -43,26 +43,32 @@ docs/          文档
 
 ## 快速开始
 
+**已有安装**请先停服并[加密备份、迁移凭证](docs/configuration.md#闲鱼登录凭证)。已有密钥请保留，重新生成会导致旧凭证无法解密。
+
 需要：
 
 - [uv](https://docs.astral.sh/uv/)（Python 3.12 以上）
 - Docker（跑本机的 PostgreSQL；Mac 上用 OrbStack 或 Docker Desktop）
-- Node.js 20 以上（打包前端；pnpm 用 Node 自带的 corepack 装）
+- Node.js 22.22.0 及以上（打包前端，推荐和 CI 一样用 Node.js 24）
 
 ```bash
 uv sync                                   # 装后端依赖
 docker compose up -d                      # 启动本机的 PostgreSQL
 uv run alembic upgrade head               # 建表；以后拉了新代码也跑一次
-uv run xym users add <用户名>              # 建管理后台的用户，提示输入密码
-cp .env.example .env                      # 可选：AI 助手、高德 key 这些配置填在这里
+uv run xym users add <用户名>              # 建管理后台的用户，密码 15～128 位
+test -f .env || cp .env.example .env
+chmod 600 .env
+# 首次安装时生成一次闲鱼凭证密钥，另存一份到密码管理器
+grep -q '^XYM_CREDENTIAL_KEY=' .env || uv run python -c 'from cryptography.fernet import Fernet; print("\nXYM_CREDENTIAL_KEY=" + Fernet.generate_key().decode())' >> .env
 
 corepack enable pnpm
-pnpm -C web install && pnpm -C web build  # 打包前端；前端代码更新后再跑一次
+(cd web && pnpm install --frozen-lockfile && pnpm build)  # 按锁文件安装并打包前端
 
 uv run xym serve                          # 接口和页面都在 8000 端口
 ```
 
 浏览器打开 http://127.0.0.1:8000 ，用刚建的用户登录，再点「登录闲鱼」用闲鱼 App 扫码。
+左下角点击用户名 →「两步验证」可以绑定验证器。公网部署建议按[登录说明](docs/auth.md#两步验证)开启强制验证。
 
 想让闲鱼登录自动续期、导入拼多多商品，再装上[浏览器插件](docs/extension.md)。
 
@@ -76,7 +82,7 @@ uv run xym serve                          # 接口和页面都在 8000 端口
 
 后台本身只听本机、明文 http，对公网由 Caddy 提供 HTTPS。大致步骤：
 
-1. 服务器上装 uv，建运行用的 `xym` 用户，在 `/etc/xym.env` 里写数据库连接串，装好 [deploy/xym.service](deploy/xym.service)；
+1. 服务器上装 uv，建运行用的 `xym` 用户，在 `/etc/xym.env` 里写数据库连接串和独立的凭证密钥，装好 [deploy/xym.service](deploy/xym.service)；
 2. 装 Caddy，用 [deploy/Caddyfile](deploy/Caddyfile) 提供 HTTPS；
 3. 在自己电脑上发版，打包前端、传代码、装依赖、跑迁移、重启服务一步完成：
 
@@ -99,6 +105,8 @@ uv run xym serve                          # 接口和页面都在 8000 端口
 | 变量 | 用途 |
 |---|---|
 | `DATABASE_URL` | 数据库连接串，不设时连本机 docker 里的库 |
+| `XYM_CREDENTIAL_KEY` | 必填，闲鱼登录凭证加密密钥，和数据分开保管 |
+| `XYM_REQUIRE_TOTP` | 设为 `1` 强制所有后台用户使用两步验证，默认 `0` |
 | `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`XYM_AGENT_MODEL` | AI 助手用的模型，默认配的是魔搭社区 |
 | `AMAP_KEY` | 高德 key，发布页按名字搜发货地 |
 | `XYM_GITHUB_TOKEN`、`XYM_GITHUB_REPO` | 问题反馈推成 GitHub issue 用的 token 和仓库 |
@@ -127,4 +135,4 @@ uv run xym serve                          # 接口和页面都在 8000 端口
 - **许可证干净**：只复用 MIT 或 Apache-2.0 的代码，GPL / AGPL 只参考思路（见 [third_party/README.md](third_party/README.md)）。
 - **底座和业务分开**：平台协议一变，只需要改 `xianyu_core`。
 - **账号安全优先**：内置限流和熔断；碰到滑块或身份验证时交给人工处理，不做自动破解。
-  账号凭证（cookie）等同于密码，只存在本机的 `data/` 里（文件权限 0600），不要外传。
+  账号凭证（cookie）等同于密码，在 `data/accounts/` 中加密保存（文件权限 0600），不要外传。

@@ -65,6 +65,12 @@ exec 9>/run/lock/xianyu-manager-deploy.lock
 flock -n 9 || { echo "已有部署正在进行，请等它完成" >&2; exit 1; }
 test "$(cat "$stage/REVISION")" = "$revision"
 test -r /etc/xym.env
+# 先查配置，漏配密钥时旧服务继续运行。不要让后面的安装命令继承密钥。
+(
+  unset XYM_CREDENTIAL_KEY
+  . /etc/xym.env
+  : "${XYM_CREDENTIAL_KEY:?升级前请先备份并在 /etc/xym.env 配置凭证加密密钥}"
+)
 id xym >/dev/null
 command -v uv >/dev/null
 command -v rsync >/dev/null
@@ -87,6 +93,7 @@ UV_PYTHON_DOWNLOADS=never uv sync --locked --no-dev --compile-bytecode --quiet
 set -a
 . /etc/xym.env
 set +a
+runuser -u xym -- .venv/bin/xym credentials migrate
 .venv/bin/alembic upgrade head
 runuser -u xym -- test -r web/dist/index.html
 systemctl start xym

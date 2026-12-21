@@ -37,6 +37,9 @@ users = Table(
     Column("id", BigInteger, Identity(), primary_key=True),
     Column("username", Text, nullable=False),
     Column("password_hash", Text, nullable=False),  # argon2id
+    Column("totp_secret", Text),  # 密文；没绑定时是 NULL
+    Column("totp_last_step", BigInteger),  # 用过的时间步不能再次登录
+    Column("totp_recovery_hash", Text),  # 一次性恢复码的 SHA-256
     # 改密码、停用时加一，之前签发的访问令牌跟着作废
     Column("token_version", Integer, nullable=False, server_default=text("0")),
     Column("disabled", Boolean, nullable=False, server_default=text("false")),
