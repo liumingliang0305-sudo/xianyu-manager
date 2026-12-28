@@ -88,7 +88,7 @@ async def run_users(args: argparse.Namespace) -> int:
         raise ValueError(f"没有用户 {args.username}")
     if args.users_command == "passwd":
         password = _read_password(f"新密码（{user.min_password}～{MAX_PASSWORD} 位）")
-        await users.set_password(user.id, password)
+        await users.set_password(user, password)
         print(f"{user.username} 的密码改好了，已登录的地方要重新登录，插件要重新绑定")
     elif args.users_command == "setup-totp":
         from app.totp import Totp

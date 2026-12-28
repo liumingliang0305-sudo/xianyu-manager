@@ -79,19 +79,13 @@ async def reconnect_im(request: Request, account_id: str) -> dict[str, Any]:
 async def message_stream(request: Request, account_id: str) -> StreamingResponse:
     """Server-Sent Events：连上先发一次 status，之后有新消息、补拉完、连接状态变了都发一条。
 
-    流开着的时候用户被停用、改了密码、账号转给了别人，下一次 ping 时断开；页面重连时就进不来了。
+    用户被停用、改了密码或账号转给别人后，下次推送或心跳前断开。
     """
     account_id = account(request, account_id)
     user: User = request.state.user
 
     def allowed() -> bool:
-        now = users(request).get(user.id)
-        return bool(
-            now
-            and not now.disabled
-            and now.token_version == user.token_version
-            and users(request).owns(user.id, account_id)
-        )
+        return users(request).can_stream(user, account_id)
 
     return StreamingResponse(
         sse_events(hub(request), account_id, allowed=allowed),

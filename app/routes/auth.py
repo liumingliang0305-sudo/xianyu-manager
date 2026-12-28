@@ -52,7 +52,7 @@ async def sign_in(request: Request, response: Response, body: SignInIn) -> dict[
         if user.totp_secret and not body.code:
             raise TotpRequiredError("请输入验证器中的动态验证码或一次性恢复码")
         request.app.state.totp.verify(user, body.code, allow_recovery=True)
-    return session(request, response, user, users(request).new_refresh_token(user.id))
+    return session(request, response, user, users(request).new_refresh_token(user))
 
 
 @public.post("/api/auth/refresh")
@@ -87,8 +87,8 @@ async def change_password(request: Request, response: Response, body: PasswordIn
         if await users(request).authenticate(user.username, body.old_password) is None:
             raise InvalidInput("原密码不对")
         request.app.state.totp.verify(user, body.code)
-    user = await users(request).set_password(user.id, body.new_password)
-    return session(request, response, user, users(request).new_refresh_token(user.id))
+    user = await users(request).set_password(user, body.new_password)
+    return session(request, response, user, users(request).new_refresh_token(user))
 
 
 @router.post("/api/auth/totp/setup")
@@ -112,7 +112,7 @@ async def confirm_totp(request: Request, response: Response, body: TotpConfirmIn
         user, recovery = request.app.state.totp.bind(user, body.ticket, body.code)
     response.headers["Cache-Control"] = "no-store"
     return {
-        **session(request, response, user, users(request).new_refresh_token(user.id)),
+        **session(request, response, user, users(request).new_refresh_token(user)),
         "recovery_code": recovery,
     }
 
@@ -130,7 +130,7 @@ async def plugin_token_info(request: Request) -> dict[str, float | None]:
 @router.post("/api/auth/plugin-token")
 async def new_plugin_token(request: Request, response: Response) -> dict[str, str | float]:
     """生成浏览器插件用的令牌，之前的作废。"""
-    token, created_at = users(request).new_plugin_token(request.state.user.id)
+    token, created_at = users(request).new_plugin_token(request.state.user)
     response.headers["Cache-Control"] = "no-store"
     return {
         "token": token,

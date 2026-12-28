@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 
+from app.auth import LoginFailedError
 from app.db import Database, Row
 from xianyu_core.errors import InvalidInput
 
@@ -142,26 +143,28 @@ class Users:
             return None
         if _hasher.check_needs_rehash(password_hash):
             new_hash = await asyncio.to_thread(_hasher.hash, password)
-            self._db.execute(
-                "UPDATE users SET password_hash = %s WHERE id = %s", (new_hash, row["id"])
+            result = self._db.execute(
+                "UPDATE users SET password_hash = %s WHERE id = %s AND token_version = %s",
+                (new_hash, row["id"], row["token_version"]),
             )
+            if not result.rowcount:
+                return None
         return User.from_row(row)
 
-    async def set_password(self, user_id: int, password: str) -> User:
+    async def set_password(self, user: User, password: str) -> User:
         """改密码时撤销所有访问令牌、刷新令牌和插件令牌。"""
-        user = self.get(user_id)
-        if user is None:
-            raise InvalidInput("用户不存在")
         check_password_rule(password, user.min_password)
         password_hash = await asyncio.to_thread(_hasher.hash, password)
         with self._db.transaction():
             row = self._db.execute(
                 "UPDATE users SET password_hash = %s, token_version = token_version + 1,"
                 " plugin_token_hash = NULL, plugin_token_at = NULL"
-                " WHERE id = %s RETURNING *",
-                (password_hash, user_id),
+                " WHERE id = %s AND token_version = %s RETURNING *",
+                (password_hash, user.id, user.token_version),
             ).fetchone()
-            self._db.execute("DELETE FROM refresh_tokens WHERE user_id = %s", (user_id,))
+            if not row:
+                raise LoginFailedError("账号状态已变更，请重新登录")
+            self._db.execute("DELETE FROM refresh_tokens WHERE user_id = %s", (user.id,))
         return User.from_row(row)
 
     def set_disabled(self, user_id: int, disabled: bool) -> None:
@@ -180,10 +183,18 @@ class Users:
 
     # ---- 刷新令牌 ----
 
-    def new_refresh_token(self, user_id: int) -> str:
+    def new_refresh_token(self, user: User) -> str:
         now = time.time()
         token = secrets.token_urlsafe(32)
         with self._db.transaction():
+            # 和撤销令牌的操作锁同一行，避免旧登录在改密或绑定验证器后补发令牌。
+            current = self._db.execute(
+                "SELECT id FROM users WHERE id = %s AND token_version = %s"
+                " AND NOT disabled FOR UPDATE",
+                (user.id, user.token_version),
+            ).fetchone()
+            if not current:
+                raise LoginFailedError("账号状态已变更，请重新登录")
             # 顺手清掉过期的
             self._db.execute(
                 "DELETE FROM refresh_tokens WHERE used_at < %s OR created_at < %s",
@@ -192,7 +203,7 @@ class Users:
             self._db.execute(
                 "INSERT INTO refresh_tokens (token_hash, user_id, created_at, used_at)"
                 " VALUES (%s, %s, %s, %s)",
-                (_digest(token), user_id, now, now),
+                (_digest(token), user.id, now, now),
             )
         return token
 
@@ -212,14 +223,17 @@ class Users:
 
     # ---- 插件令牌：只能同步闲鱼登录和导入拼多多商品 ----
 
-    def new_plugin_token(self, user_id: int) -> tuple[str, float]:
+    def new_plugin_token(self, user: User) -> tuple[str, float]:
         """生成新的插件令牌，旧的作废。令牌只在这时候拿得到，库里只存哈希。"""
         token = PLUGIN_TOKEN_PREFIX + secrets.token_urlsafe(32)
         now = time.time()
-        self._db.execute(
-            "UPDATE users SET plugin_token_hash = %s, plugin_token_at = %s WHERE id = %s",
-            (_digest(token), now, user_id),
+        result = self._db.execute(
+            "UPDATE users SET plugin_token_hash = %s, plugin_token_at = %s"
+            " WHERE id = %s AND token_version = %s AND NOT disabled",
+            (_digest(token), now, user.id, user.token_version),
         )
+        if not result.rowcount:
+            raise LoginFailedError("账号状态已变更，请重新登录")
         return token, now
 
     def drop_plugin_token(self, user_id: int) -> None:
@@ -248,6 +262,18 @@ class Users:
 
     def owns(self, user_id: int, account_id: str) -> bool:
         return self.owner(account_id) == user_id
+
+    def can_stream(self, user: User, account_id: str) -> bool:
+        """推送前用一次查询同时确认登录版本和账号归属。"""
+        return (
+            self._db.execute(
+                "SELECT 1 FROM users u JOIN account_owners a ON a.user_id = u.id"
+                " WHERE u.id = %s AND u.token_version = %s AND NOT u.disabled"
+                " AND a.account_id = %s",
+                (user.id, user.token_version, account_id),
+            ).fetchone()
+            is not None
+        )
 
     def account_ids(self, user_id: int) -> set[str]:
         return set(self.accounts_added(user_id))

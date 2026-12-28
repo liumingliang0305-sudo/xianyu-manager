@@ -92,6 +92,40 @@ def test_too_many_wrong_passwords_locks_the_username(client, database_url):
     assert (resp.status_code, resp.json()["code"]) == (429, "too_many_attempts")
 
 
+def test_wrong_current_password_counts_toward_login_limit(client, database_url):
+    add_user(database_url)
+    sign_in(client)
+    body = {"old_password": "wrong", "new_password": "new-password-for-xym"}
+    for _ in range(auth.MAX_FAILURES):
+        assert client.post("/api/auth/password", json=body).status_code == 400
+    assert client.post("/api/auth/password", json=body).status_code == 429
+
+
+@pytest.mark.parametrize("action", ["login", "password"])
+def test_in_flight_request_cannot_undo_password_reset(client, database_url, monkeypatch, action):
+    add_user(database_url)
+    if action == "password":
+        sign_in(client)
+    original = Users.authenticate
+
+    async def reset_after_verification(users, username, password):
+        verified = await original(users, username, password)
+        await users.set_password(verified, "admin-reset-password")
+        return verified
+
+    monkeypatch.setattr(Users, "authenticate", reset_after_verification)
+    body = (
+        {"username": "tester", "password": PASSWORD}
+        if action == "login"
+        else {"old_password": PASSWORD, "new_password": "late-password-change"}
+    )
+    resp = client.post(f"/api/auth/{action}", json=body)
+    assert resp.status_code == 401 and "set-cookie" not in resp.headers
+    assert client.post("/api/auth/refresh").status_code == 401
+    monkeypatch.setattr(Users, "authenticate", original)
+    assert sign_in(client, password="admin-reset-password")
+
+
 @pytest.fixture
 def bound(client, database_url, monkeypatch):
     now = int(time.time())
@@ -229,7 +263,7 @@ def test_password_lengths_and_legacy_login(client, users, database, database_url
         body = {"old_password": legacy, "new_password": "鱼" * n}
         assert client.post("/api/auth/password", json=body).status_code == (200 if n == 15 else 400)
     user = users.find("tester")
-    asyncio.run(users.set_password(user.id, "x" * 128))
+    asyncio.run(users.set_password(user, "x" * 128))
     assert sign_in(client, password="x" * 128)
     resp = client.post("/api/auth/login", json={"username": "tester", "password": "x" * 129})
     assert resp.status_code == 401
@@ -238,7 +272,7 @@ def test_password_lengths_and_legacy_login(client, users, database, database_url
 def test_totp_password_change_checks_code_and_minimum(bound, client, users):
     otp, _ = bound
     with pytest.raises(ValueError, match="8～128"):
-        asyncio.run(users.set_password(users.find("tester").id, "q" * 7))
+        asyncio.run(users.set_password(users.find("tester"), "q" * 7))
     body = {"old_password": PASSWORD, "new_password": "q" * 8}
     assert client.post("/api/auth/password", json=body).status_code == 401
     body["code"] = otp.now()
@@ -447,6 +481,20 @@ def test_claim_and_assign(users):
     users.assign(UNB, bob.id)
     assert users.account_ids(bob.id) == {UNB}
     assert users.account_ids(alice.id) == set()
+
+
+def test_stream_and_plugin_require_current_user_version(users):
+    alice = run_create(users, "alice")
+    users.claim(UNB, alice.id)
+    assert users.can_stream(alice, UNB)
+    assert not users.can_stream(alice, OTHER)
+    current = asyncio.run(users.set_password(alice, "new-password-for-xym"))
+    assert not users.can_stream(alice, UNB)
+    assert users.can_stream(current, UNB)
+    with pytest.raises(auth.LoginFailedError):
+        users.new_plugin_token(alice)
+    users.release(UNB, alice.id)
+    assert not users.can_stream(current, UNB)
 
 
 @pytest.mark.parametrize("name", ["a", "has space", "x" * 33, "a/b"])

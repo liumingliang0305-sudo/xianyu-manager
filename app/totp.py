@@ -85,8 +85,8 @@ class Totp:
         if allow_recovery and len(code) == 32:
             result = self._db.execute(
                 "UPDATE users SET totp_recovery_hash = NULL"
-                " WHERE id = %s AND totp_recovery_hash = %s",
-                (user.id, hashlib.sha256(code.encode()).hexdigest()),
+                " WHERE id = %s AND token_version = %s AND totp_recovery_hash = %s",
+                (user.id, user.token_version, hashlib.sha256(code.encode()).hexdigest()),
             )
         else:
             try:

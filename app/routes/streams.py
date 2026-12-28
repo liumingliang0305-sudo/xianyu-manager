@@ -17,20 +17,15 @@ async def sse_events(
     ping: float = SSE_PING,
     allowed: Callable[[], bool] | None = None,
 ) -> AsyncIterator[str]:
-    """`allowed`：每次 ping 前确认一下还有没有权限看这个账号，没有了就结束。"""
+    """每次推送和空闲心跳都检查权限，持续有消息时也能及时断开。"""
     with hub.subscribe(account_id) as queue:
-        yield _sse({"type": "status", **hub.status(account_id)})
-        while True:
+        event = {"type": "status", **hub.status(account_id)}
+        while event is not CLOSING and (allowed is None or allowed()):
+            yield _sse(event) if event is not None else ": ping\n\n"
             try:
                 event = await asyncio.wait_for(queue.get(), ping)
             except TimeoutError:
-                if allowed and not allowed():
-                    return
-                yield ": ping\n\n"
-                continue
-            if event is CLOSING:
-                return
-            yield _sse(event)
+                event = None
 
 
 def _sse(event: dict[str, Any]) -> str:

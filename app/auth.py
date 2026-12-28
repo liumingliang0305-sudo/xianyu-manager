@@ -20,10 +20,14 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import jwt
 
-from app.users import User
+from xianyu_core.errors import InvalidInput
+
+if TYPE_CHECKING:
+    from app.users import User
 
 KEY_PATH = Path("data/auth.key")
 ACCESS_TTL = 15 * 60
@@ -132,7 +136,7 @@ class LoginLimiter:
         entry.active += 1
         try:
             yield
-        except LoginFailedError:
+        except (LoginFailedError, InvalidInput):
             entry.failures.append(time.monotonic())
             raise
         else:

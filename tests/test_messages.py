@@ -1021,6 +1021,21 @@ def test_sse_ends_when_access_is_gone(accounts, store):
 
     run(go())
     assert not hub._subscribers[UNB]
+
+
+def test_sse_checks_permission_before_queued_events(accounts, store):
+    hub = make_hub(store, accounts, FakeIm())
+
+    async def go():
+        allowed = True
+        stream = sse_events(hub, UNB, ping=5, allowed=lambda: allowed)
+        await anext(stream)
+        hub.publish(UNB, {"type": "message", "cid": "777"})
+        allowed = False
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+    run(go())
     assert not hub._subscribers[UNB]
 
 
