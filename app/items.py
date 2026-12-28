@@ -203,7 +203,17 @@ class ItemService:
         if status is not None:
             sql += " AND status = %s"
             args.append(status)
-        if not include_gone:
+        if include_gone:
+            # 重新上架会换 ID。只从「不在主页」里排除已成功上架的旧 ID，
+            # 仍在主页的在售、已卖出商品照常显示，历史记录也保留。
+            sql += """
+                AND (on_platform OR NOT EXISTS (
+                    SELECT 1 FROM item_ops op
+                    WHERE op.account_id = items.account_id AND op.action = 'relist' AND op.ok
+                      AND op.detail::jsonb ->> 'from_item' = items.item_id
+                ))
+            """
+        else:
             sql += " AND on_platform"
         sql += " ORDER BY status, first_seen_at DESC"
         records = [ItemRecord.from_row(r) for r in self._db.execute(sql, args)]

@@ -804,16 +804,22 @@ def test_relist_refuses_items_still_on_sale(service, platform, items):
 
 
 def test_failed_relist_is_logged_and_can_retry(service, platform, items):
+    run(items.sync(UNB))
+    platform.items["1002"]["status"] = -1
+    run(items.sync(UNB))
     draft = run(service.relist_item(UNB, "1002"))
+    assert [it.item_id for it in items.list(UNB, include_gone=True)] == ["1001", "1002"]
     platform.fail["mtop.idle.pc.idleitem.publish"] = "FAIL_BIZ_X::类目不对"
     with pytest.raises(Exception, match="类目不对"):
         run(service.publish(UNB, draft.id))
     assert "类目不对" in service.get(UNB, draft.id).error
     [op] = items.history(UNB)
     assert (op.action, op.ok, op.item_id, op.detail["from_item"]) == ("relist", False, "", "1002")
+    assert [it.item_id for it in items.list(UNB, include_gone=True)] == ["1001", "1002"]
 
     del platform.fail["mtop.idle.pc.idleitem.publish"]
     assert run(service.publish(UNB, draft.id)).item_id == "9001"
+    assert {it.item_id for it in items.list(UNB, include_gone=True)} == {"1001", "9001"}
 
 
 # ---- 网页端发不了的商品 ----

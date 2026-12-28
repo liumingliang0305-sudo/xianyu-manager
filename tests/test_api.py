@@ -557,11 +557,40 @@ def test_relist_item_directly(client, platform):
     client.post(items_url("/sync"), json={})
     draft = client.post(items_url("/1002/relist"), json={"publish": True}).json()
     assert (draft["item_id"], draft["relist_item_id"]) == ("9001", "1002")
-    items = {it["item_id"]: it for it in client.get(items_url()).json()["items"]}
+    url = items_url("?include_gone=true")
+    items = {it["item_id"]: it for it in client.get(url).json()["items"]}
     assert items["9001"]["status"] == 0
     [op] = client.get(f"/api/accounts/{UNB}/item-ops").json()["ops"]
     assert (op["action"], op["item_id"]) == ("relist", "9001")
     assert items["1002"]["web_blocked"] is None
+    # 原商品还在主页时保留售出记录，之后从主页消失也不再列入下架列表。
+    assert items["1002"]["status"] == 1
+    platform.items["1002"]["status"] = -1
+    assert client.post(items_url("/sync")).is_success
+    assert {it["item_id"] for it in client.get(url).json()["items"]} == {"1001", "9001"}
+
+
+def test_relist_downshelf_cycles_only_show_the_latest_listing(client, platform):
+    # 内容相同、没有重新上架关系的另一件商品仍要单独显示。
+    platform.items["1003"] = platform.items["1001"].copy()
+    assert client.post(items_url("/sync")).is_success
+    platform.items["1001"]["status"] = platform.items["1003"]["status"] = -1
+    assert client.post(items_url("/sync")).is_success
+
+    def gone_ids():
+        items = client.get(items_url("?include_gone=true")).json()["items"]
+        return sorted(it["item_id"] for it in items if not it["on_platform"])
+
+    assert gone_ids() == ["1001", "1003"]
+    assert client.post(items_url("/1001/relist"), json={"publish": True}).is_success
+    assert gone_ids() == ["1003"]
+    assert client.post(items_url("/9001/downshelf")).is_success
+    assert gone_ids() == ["1003", "9001"]
+    assert client.post(items_url("/9001/relist"), json={"publish": True}).is_success
+    assert gone_ids() == ["1003"]
+    platform.items["9002"]["status"] = -1
+    assert client.post(items_url("/sync")).is_success
+    assert gone_ids() == ["1003", "9002"]
 
 
 def test_relist_of_web_unsupported_item(client, platform):
