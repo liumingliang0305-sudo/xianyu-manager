@@ -126,8 +126,15 @@ async def configure_autosync(
     request: Request, account_id: str, job: str, body: AutoSyncIn
 ) -> dict[str, Any]:
     """开关一种同步（items / sold / bought）、改定时的间隔。"""
-    account_id = account(request, account_id)
-    autosync(request).configure(account_id, job, enabled=body.enabled, interval=body.interval)
+    async with request.app.state.locks[account_id]:
+        account_id = account(request, account_id)
+        autosync(request).configure(
+            account_id,
+            job,
+            enabled=body.enabled,
+            interval=body.interval,
+            relist_mode=body.relist_mode,
+        )
     return autosync_info(request, account_id)
 
 

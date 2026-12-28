@@ -117,7 +117,7 @@ export function useDownshelf(account: string) {
 /**
  * 重新上架：照这个商品抄一个草稿。publish 是抄完直接发，否则拿到草稿放进发布页的列表（已经在里面的换掉），
  * 跳过去时直接就是它。直接发的成功失败都要刷新：新商品进列表，失败的草稿和原因进发布页。
- * 只抄草稿的失败了也刷新：网页端发不了的商品不建草稿，记一条改动，列表里这件不再让点重新上架。
+ * 建草稿也刷新商品列表：手动接手会取消自动上架，网页端发不了的商品会记一条失败的改动。
  */
 export function useRelist(account: string) {
   const client = useQueryClient()
@@ -130,8 +130,8 @@ export function useRelist(account: string) {
         old ? [draft, ...old.filter((d) => d.id !== draft.id)] : old,
       ),
     onSettled: (_data, error, v) => {
-      if (!v.publish && !error) return
       refresh()
+      if (!v.publish && !error) return
       client.invalidateQueries({ queryKey: draftKeys.list(account) })
     },
   })

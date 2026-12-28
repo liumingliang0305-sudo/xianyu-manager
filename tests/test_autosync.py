@@ -21,6 +21,8 @@ from app.autosync import (
     VISIT,
     AutoSync,
 )
+from app.drafts import DraftService
+from app.images import ImageStore
 from app.items import ItemService
 from app.orders import OrderService
 from xianyu_core.errors import MtopError
@@ -33,12 +35,14 @@ BOUGHT_LIST = "mtop.idle.web.trade.bought.list"
 
 
 def make(database, accounts, events=None, **options) -> AutoSync:
+    items = ItemService(database, accounts, interval=0)
     return AutoSync(
         database,
         accounts,
         defaultdict(asyncio.Lock),
-        ItemService(database, accounts, interval=0),
+        items,
         OrderService(database, accounts, interval=0),
+        DraftService(database, accounts, items, ImageStore(accounts.root / "images")),
         publish=(lambda account_id, event: events.append(event)) if events is not None else None,
         **options,
     )
@@ -354,3 +358,167 @@ def test_serve_syncs_in_background(accounts, platform, database_url, monkeypatch
     # 启动时第一轮就把从没同步过的都同步了
     assert sorted(i["item_id"] for i in items) == ["1001", "1002"]
     assert {j["last_trigger"] for j in jobs} == {SCHEDULE}
+
+
+def test_relist_settings_are_per_account_and_only_for_items(client, platform):
+    def mode():
+        return client.get(URL).json()["jobs"][0]["relist_mode"]
+
+    assert mode() == "off"
+    assert client.put(f"{URL}/items", json={"relist_mode": "tomorrow"}).status_code == 400
+    assert client.put(f"{URL}/sold", json={"relist_mode": "immediate"}).status_code == 400
+    assert (
+        client.put("/api/accounts/999/autosync/items", json={"relist_mode": "off"}).status_code
+        == 404
+    )
+    assert client.put(f"{URL}/items", json={"relist_mode": "immediate"}).is_success
+    assert client.put(f"{URL}/items", json={"interval": HOUR}).is_success
+    assert mode() == "immediate"
+    assert platform.calls == []
+    assert client.put(f"{URL}/items", json={"enabled": False}).is_success
+    assert mode() == "off"
+    assert client.put(f"{URL}/items", json={"relist_mode": "immediate"}).status_code == 400
+
+
+def test_relist_only_on_new_sale_and_only_once(client, platform):
+    url = f"/api/accounts/{UNB}/items"
+    client.put(f"{URL}/items", json={"relist_mode": "immediate"})
+    assert client.post(f"{url}/sync").is_success
+    assert not platform.published  # 首次导入已卖出的 1002
+    platform.items["1001"]["status"] = 1
+    for _ in range(2):
+        assert client.post(f"{url}/sync").is_success
+    assert len(platform.published) == 1
+    [op] = client.get(f"/api/accounts/{UNB}/item-ops").json()["ops"]
+    assert op["ok"] and op["detail"]["automatic"]
+    assert (op["detail"]["from_item"], op["item_id"]) == ("1001", "9001")
+    # 手动下架和从主页消失都不是售出
+    assert client.post(f"{url}/9001/downshelf").is_success
+    platform.items["9001"]["status"] = 1
+    assert client.post(f"{url}/sync").is_success
+    assert len(platform.published) == 1
+
+
+def test_disabled_does_not_backfill_previous_sales(database, accounts, platform):
+    service = make(database, accounts)
+    asyncio.run(service.run(UNB, ITEMS, MANUAL))
+    platform.items["1001"]["status"] = 1
+    asyncio.run(service.run(UNB, ITEMS, MESSAGE))
+    service.configure(UNB, ITEMS, relist_mode="immediate")
+    asyncio.run(service.run(UNB, ITEMS, VISIT))
+    assert not platform.published
+
+
+def queue_sale(database, accounts, platform):
+    service = make(database, accounts)
+    service.configure(UNB, ITEMS, relist_mode="after_1h")
+    asyncio.run(service.run(UNB, ITEMS, MANUAL))
+    platform.items["1001"]["status"] = 1
+    asyncio.run(service.run(UNB, ITEMS, MESSAGE))
+    assert not platform.published
+    return service
+
+
+def test_pending_relist_survives_restart_without_timer_reset(
+    database, accounts, platform, monkeypatch
+):
+    service = queue_sale(database, accounts, platform)
+    detected = service.status(UNB, ITEMS).last_ok_at
+    items = ItemService(database, accounts)
+    due = items.get(UNB, "1001").relist_at
+    assert abs(due - detected - HOUR) < 1
+    service = make(database, accounts)
+    monkeypatch.setattr(time, "time", lambda: due - 1)
+    asyncio.run(service.run(UNB, ITEMS, MANUAL))
+    assert items.get(UNB, "1001").relist_at == due
+    assert (UNB, ITEMS) not in asyncio.run(service.run_due())
+    assert not platform.published
+    monkeypatch.setattr(time, "time", lambda: due)
+    assert (UNB, ITEMS) in asyncio.run(service.run_due())
+    assert len(platform.published) == 1
+    assert items.get(UNB, "1001").relist_at is None
+    assert asyncio.run(service.run_due()) == []
+
+
+@pytest.mark.parametrize("cancel", ["refund", "gone", "off", "disable_sync", "draft", "manual"])
+def test_pending_relist_cancelled(database, accounts, platform, cancel):
+    service = queue_sale(database, accounts, platform)
+    if cancel in ("refund", "gone"):
+        platform.items["1001"]["status"] = 0 if cancel == "refund" else 2
+    elif cancel == "off":
+        service.configure(UNB, ITEMS, relist_mode="off")
+        service.configure(UNB, ITEMS, relist_mode="after_1h")
+    elif cancel == "disable_sync":
+        service.configure(UNB, ITEMS, enabled=False)
+        service.configure(UNB, ITEMS, enabled=True, relist_mode="after_1h")
+    else:
+        draft = asyncio.run(service._drafts.relist_item(UNB, "1001"))
+        if cancel == "manual":
+            asyncio.run(service._drafts.publish(UNB, draft.id))
+    database.execute("UPDATE items SET relist_at = relist_at - 3601")
+    asyncio.run(service.run_due())
+    assert len(platform.published) == (1 if cancel == "manual" else 0)
+    assert service._items.next_relist_at(UNB) is None
+
+
+def test_switch_to_immediate_includes_pending_sale(database, accounts, platform):
+    service = queue_sale(database, accounts, platform)
+    service.configure(UNB, ITEMS, relist_mode="immediate")
+    asyncio.run(service.run_due())
+    assert len(platform.published) == 1
+
+
+@pytest.mark.parametrize("failure", ["sku", "publish", "draft"])
+def test_automatic_relist_failure_logged_once(database, accounts, platform, failure):
+    service = make(database, accounts)
+    if failure == "draft":
+        asyncio.run(service._drafts.relist_item(UNB, "1001"))
+    elif failure == "sku":
+        platform.items["1001"]["sku"] = [{"priceInCent": "100"}]
+    else:
+        platform.publish_limited = True
+    service.configure(UNB, ITEMS, relist_mode="immediate")
+    asyncio.run(service.run(UNB, ITEMS, MANUAL))
+    platform.items["1001"]["status"] = 1
+    for _ in range(2):
+        asyncio.run(service.run(UNB, ITEMS, MESSAGE))
+    assert not platform.published
+    [op] = service._items.history(UNB)
+    assert not op.ok and op.detail["automatic"] and op.detail["from_item"] == "1001"
+    assert service.status(UNB, ITEMS).last_error is None
+
+
+def test_sale_message_checks_now_and_rechecks_lagging_listing(database, accounts, platform):
+    async def go():
+        service = make(database, accounts, tick=3600, trigger_delay=0.05)
+        service.configure(UNB, ITEMS, relist_mode="immediate")
+        await service.run_due()
+        service.start()
+        try:
+            platform.calls.clear()
+            service.later(UNB, ITEMS, item_id="1001")
+            await asyncio.sleep(0)
+            assert calls(platform, ITEM_LIST) == 1
+            assert not platform.published
+            platform.items["1001"]["status"] = 1
+            async with asyncio.timeout(3):
+                while not platform.published:
+                    await asyncio.sleep(0.01)
+            assert calls(platform, ITEM_LIST) == 2
+            assert len(platform.published) == 1
+        finally:
+            await service.aclose()
+
+    asyncio.run(go())
+
+
+def test_pending_relist_paused_during_risk_control(database, accounts, platform):
+    guard = Guard()
+    accounts = Accounts(accounts.root, transport=httpx.MockTransport(platform), guard=guard)
+    service = queue_sale(database, accounts, platform)
+    database.execute("UPDATE items SET relist_at = relist_at - 3601")
+    guard.trip(UNB, "RGV587_ERROR")
+    platform.calls.clear()
+    assert asyncio.run(service.run_due()) == []
+    assert platform.calls == []
+    assert service._items.next_relist_at(UNB) is not None

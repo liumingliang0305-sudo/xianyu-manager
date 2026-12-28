@@ -31,7 +31,7 @@ import {
 } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { Item } from "@/lib/api"
-import { count, itemState, itemUrl, yuan } from "@/lib/format"
+import { count, itemState, itemUrl, shortTime, yuan } from "@/lib/format"
 
 import { ItemThumb, StateBadge } from "./item-bits"
 
@@ -177,6 +177,15 @@ function ItemMenu({ item, onAction }: { item: Item; onAction: OnAction }) {
 }
 
 /** 商品名格子：缩略图、标题、商品 ID，点开看详情 */
+function RelistTime({ item }: { item: Item }) {
+  if (item.relist_at == null) return null
+  return (
+    <span className="block text-xs text-muted-foreground tabular-nums">
+      预计 {shortTime(item.relist_at)} 自动上架
+    </span>
+  )
+}
+
 function ItemCell({ item, onAction }: { item: Item; onAction: OnAction }) {
   return (
     <button
@@ -190,6 +199,7 @@ function ItemCell({ item, onAction }: { item: Item; onAction: OnAction }) {
         <div className="mt-0.5 font-mono text-xs text-muted-foreground" translate="no">
           {item.item_id}
         </div>
+        <RelistTime item={item} />
       </div>
     </button>
   )
@@ -329,6 +339,7 @@ export function ItemsTable({
                   <span className="tabular-nums">想要 {count(item.want_count)}</span>
                   <span className="tabular-nums">浏览 {count(item.browse_count)}</span>
                 </div>
+                <RelistTime item={item} />
               </div>
             </button>
             <ItemMenu item={item} onAction={onAction} />

@@ -107,6 +107,7 @@ items = Table(
     Column("stats_at", Double),  # 上次存插件拿来的想要、浏览、收藏数的时间，没拿过是 NULL
     # 最近一次同步时还在主页列表里
     Column("on_platform", Boolean, nullable=False, server_default=text("true")),
+    Column("relist_at", Double),  # 售出后计划自动上架的时间，NULL 表示没有待办
     Column("first_seen_at", Double, nullable=False),
     Column("synced_at", Double, nullable=False),
 )
@@ -259,6 +260,7 @@ sync_jobs = Table(
     Column("account_id", Text, primary_key=True),
     Column("job", Text, primary_key=True),  # items 商品 / sold 卖出的进行中订单 / bought 买到的订单
     Column("enabled", Boolean, nullable=False, server_default=text("true")),
+    Column("relist_mode", Text, nullable=False, server_default="off"),  # 只用于商品同步
     Column("interval", Double),  # 定时同步的间隔（秒），NULL 是默认值
     Column("last_run_at", Double),  # 上次跑完的时间，成功失败都算
     Column("last_ok_at", Double),  # 上次成功的时间

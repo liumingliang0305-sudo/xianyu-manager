@@ -19,6 +19,7 @@ function change(op: ItemOp): string {
     return op.detail.orig_to != null ? `${text}，原价 ${yuan(op.detail.orig_to)}` : text
   }
   if (op.action === "publish") return yuan(op.detail.price)
+  if (op.action === "relist" && !op.ok) return `原商品 ${op.detail.from_item}`
   if (op.action === "relist") return `${yuan(op.detail.price)}，照 ${op.detail.from_item} 发的新商品`
   if (op.action === "edit") {
     const fields = (op.detail.fields ?? []).join("、")
@@ -57,7 +58,9 @@ export function OpsList({ ops, titles }: { ops: ItemOp[]; titles?: Map<string, s
           />
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-baseline gap-x-2">
-              <span className="font-medium">{ACTION_LABEL[op.action] ?? op.action}</span>
+              <span className="font-medium">
+                {op.detail.automatic ? "售出后自动上架" : ACTION_LABEL[op.action] ?? op.action}
+              </span>
               <span className="tabular-nums">{change(op)}</span>
               {titles && (
                 <span className="truncate text-muted-foreground">{target(op, titles)}</span>

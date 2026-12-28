@@ -51,6 +51,7 @@ class OrderSyncIn(BaseModel):
 class AutoSyncIn(BaseModel):
     enabled: bool | None = None
     interval: float | None = None  # 秒，只能是 INTERVAL_CHOICES 里的
+    relist_mode: str | None = None
 
 
 class VisitIn(BaseModel):

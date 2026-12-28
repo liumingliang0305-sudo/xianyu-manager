@@ -375,6 +375,7 @@ def create_app(
             locks,
             app.state.items,
             app.state.orders,
+            app.state.drafts,
             publish=lambda account_id, event: hub.publish(account_id, event),
             **(auto_sync_options or {}),
         )
@@ -383,7 +384,7 @@ def create_app(
         def order_status_changed(account_id: str, order: OrderRecord) -> None:
             # 卖出的订单新记下、状态变了，商品多半也变了（卖掉了、退款后回到在售）
             if order.side == SOLD:
-                autosync.later(account_id, ITEMS)
+                autosync.later(account_id, ITEMS, item_id=order.item_id)
 
         # 交易消息里的订单自动记进本地库，记下了推给页面
         feed = OrderFeed(

@@ -10,7 +10,16 @@ export type SyncJob = "items" | OrderSide
 /** 谁触发的：定时、打开页面、交易消息、手动 */
 export type SyncTrigger = "schedule" | "visit" | "message" | "manual"
 
+export type RelistMode = "off" | "immediate" | "after_1h"
+
+export interface SyncSettings {
+  enabled?: boolean
+  interval?: number
+  relist_mode?: RelistMode
+}
+
 export interface SyncJobStatus {
+  relist_mode: RelistMode
   job: SyncJob
   enabled: boolean
   /** 定时同步的间隔，秒 */
@@ -173,7 +182,7 @@ export const ordersApi = {
     }),
 
   /** 开关一种自动同步、改定时的间隔（秒） */
-  configureAutoSync: (account: string, job: SyncJob, body: { enabled?: boolean; interval?: number }) =>
+  configureAutoSync: (account: string, job: SyncJob, body: SyncSettings) =>
     request<AutoSyncState>(`${autoSyncPath(account)}/${job}`, {
       method: "PUT",
       body: JSON.stringify(body),

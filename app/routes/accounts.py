@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
+from app.autosync import ITEMS
 from app.login import (
     imported_text,
     parse_cookie_header,
@@ -14,6 +15,7 @@ from app.login import (
 from app.routes.dependencies import (
     account,
     account_info,
+    autosync,
     current_user,
     hub,
     importing_user,
@@ -70,6 +72,7 @@ async def remove_account(request: Request, account_id: str) -> dict[str, Any]:
     account_id = account(request, account_id)
     # 等这个账号手上的平台请求做完再删，免得请求结束时把凭证写回来
     async with locks[account_id]:
+        autosync(request).configure(account_id, ITEMS, relist_mode="off")
         accounts.remove(account_id)
         users(request).release(account_id, request.state.user.id)
         matrix(request).forget(account_id)

@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { useEffect } from "react"
 
-import { api, subscribeMessages, type SyncJob } from "@/lib/api"
+import { api, subscribeMessages, type SyncJob, type SyncSettings } from "@/lib/api"
 
 export const autoSyncKeys = {
   status: (account: string) => ["autosync", account] as const,
@@ -46,7 +46,12 @@ export function useAutoSyncVisit(account: string, jobs: SyncJob[]) {
 export function onSyncEvent(client: QueryClient, account: string, data: string) {
   void client.invalidateQueries({ queryKey: autoSyncKeys.status(account) })
   const event = JSON.parse(data) as { job: SyncJob; running: boolean }
-  if (!event.running) void client.invalidateQueries({ queryKey: DATA_KEYS[event.job](account) })
+  if (event.running) return
+  void client.invalidateQueries({ queryKey: DATA_KEYS[event.job](account) })
+  if (event.job === "items") {
+    void client.invalidateQueries({ queryKey: ["item-ops", account] })
+    void client.invalidateQueries({ queryKey: ["drafts", account] })
+  }
 }
 
 /**
@@ -73,8 +78,11 @@ export function useSyncStream(account: string, jobs: SyncJob[]) {
 export function useConfigureAutoSync(account: string) {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: (v: { job: SyncJob; enabled?: boolean; interval?: number }) =>
-      api.configureAutoSync(account, v.job, { enabled: v.enabled, interval: v.interval }),
-    onSuccess: (state) => client.setQueryData(autoSyncKeys.status(account), state),
+    mutationFn: ({ job, ...body }: SyncSettings & { job: SyncJob }) =>
+      api.configureAutoSync(account, job, body),
+    onSuccess: (state, { job }) => {
+      client.setQueryData(autoSyncKeys.status(account), state)
+      if (job === "items") void client.invalidateQueries({ queryKey: DATA_KEYS.items(account) })
+    },
   })
 }

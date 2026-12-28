@@ -542,7 +542,7 @@ class DraftService:
             self.delete(account_id, old["id"])
         return self._insert_from_detail(account_id, detail, edit_item_id=item_id)
 
-    async def relist_item(self, account_id: str, item_id: str) -> Draft:
+    async def relist_item(self, account_id: str, item_id: str, *, automatic: bool = False) -> Draft:
         """重新上架一个下架或卖掉的商品：照它在闲鱼上的样子（editDetail）抄一个发新商品的草稿。
 
         发布出去是一个新商品（新的商品 ID，想要、浏览从零算），原来的商品不动。
@@ -553,31 +553,43 @@ class DraftService:
         record = self._items.get(account_id, item_id)
         if record and record.on_platform and record.status == ONLINE:
             raise InvalidInput("这个商品还在卖，不用重新上架（App 里下架了的话先同步一次）")
-        row = self._db.execute(
-            "SELECT * FROM drafts WHERE account_id = %s AND relist_item_id = %s AND item_id IS NULL"
-            " ORDER BY id DESC LIMIT 1",
-            (account_id, item_id),
-        ).fetchone()
-        if row:
-            return Draft.from_row(row)
-        async with self._accounts.mtop(account_id) as mtop:
-            detail = await ItemApi(mtop).edit_detail(item_id)
-            if detail.get("itemSkuList"):
-                raise InvalidInput("多规格商品网页端发不了，请在闲鱼 App 里重新上架")
-            unsupported = await _web_unsupported(PublishApi(mtop), detail)
-        if unsupported:
-            cards = "、".join(unsupported)
-            message = f"这个商品的分类网页端发不了（要填{cards}），请到闲鱼 App 里重新上架"
-            price = _int_or_none((detail.get("itemPriceDTO") or {}).get("priceInCent"))
-            self._items.log_op(
-                account_id,
-                "",
-                "relist",
-                {"price": price, "from_item": item_id, WEB_UNSUPPORTED: True},
-                error=message,
-            )
-            raise WebUnsupportedError(message)
-        return self._insert_from_detail(account_id, detail, relist_item_id=item_id)
+        # 手动接手后，即使只建了草稿，也不再替用户提交。
+        if record and record.relist_at is not None:
+            self._items.cancel_relist(account_id, item_id)
+        price = record.price_cent if record else None
+        try:
+            row = self._db.execute(
+                "SELECT * FROM drafts WHERE account_id = %s AND relist_item_id = %s"
+                " AND item_id IS NULL ORDER BY id DESC LIMIT 1",
+                (account_id, item_id),
+            ).fetchone()
+            if row:
+                if automatic:
+                    raise InvalidInput("已有未发布的上架草稿，请在发布页确认后手动发布")
+                return Draft.from_row(row)
+            async with self._accounts.mtop(account_id) as mtop:
+                detail = await ItemApi(mtop).edit_detail(item_id)
+                price = _int_or_none((detail.get("itemPriceDTO") or {}).get("priceInCent"))
+                if detail.get("itemSkuList"):
+                    raise InvalidInput("多规格商品网页端发不了，请在闲鱼 App 里重新上架")
+                unsupported = await _web_unsupported(PublishApi(mtop), detail)
+            if unsupported:
+                cards = "、".join(unsupported)
+                raise WebUnsupportedError(
+                    f"这个商品的分类网页端发不了（要填{cards}），请到闲鱼 App 里重新上架"
+                )
+            return self._insert_from_detail(account_id, detail, relist_item_id=item_id)
+        except Exception as exc:
+            if automatic or isinstance(exc, WebUnsupportedError):
+                info = {"price": price, "from_item": item_id}
+                if automatic:
+                    info["automatic"] = True
+                if isinstance(exc, WebUnsupportedError):
+                    info[WEB_UNSUPPORTED] = True
+                self._items.log_op(
+                    account_id, "", "relist", info, error=str(exc) or type(exc).__name__
+                )
+            raise
 
     def _insert_from_detail(
         self,
@@ -631,7 +643,9 @@ class DraftService:
         ).fetchone()
         return Draft.from_row(row)
 
-    async def publish(self, account_id: str, draft_id: int, *, force: bool = False) -> Draft:
+    async def publish(
+        self, account_id: str, draft_id: int, *, force: bool = False, automatic: bool = False
+    ) -> Draft:
         """发到闲鱼。先在本地把能查的都查一遍（不请求平台），再查发布限制和违禁词、传图、发布。
 
         编辑已有商品的草稿是把改动提交上去（`_submit_edit`），`force` 是改价超过保护线也提交。
@@ -641,15 +655,23 @@ class DraftService:
         if draft.edit_item_id:
             return await self._submit_edit(draft, force=force)
         # 本地检查，图还没传，地址先空着
-        if draft.relist_item_id:
-            self._edit_payload(draft)
-        else:
-            self._payload(draft, [UploadedImage("", img.width, img.height) for img in draft.images])
         action = "relist" if draft.relist_item_id else "publish"
         detail: dict[str, Any] = {"draft_id": draft.id, "price": draft.price_cent}
         if draft.relist_item_id:
             detail["from_item"] = draft.relist_item_id
+            if not automatic:
+                self._items.cancel_relist(account_id, draft.relist_item_id)
+        if automatic:
+            detail["automatic"] = True
+        validated = False
         try:
+            if draft.relist_item_id:
+                self._edit_payload(draft)
+            else:
+                self._payload(
+                    draft, [UploadedImage("", img.width, img.height) for img in draft.images]
+                )
+            validated = True
             async with self._accounts.mtop(account_id) as mtop:
                 api = PublishApi(mtop)
                 await api.check_limit()
@@ -657,6 +679,8 @@ class DraftService:
                 await self._upload(api, draft)
                 item_id = await api.publish(await self._publish_payload(api, draft))
         except Exception as exc:
+            if not validated and not automatic:
+                raise  # 手动发布时，本地表单错误仍直接交给页面
             message = str(exc) or type(exc).__name__
             if isinstance(exc, WebUnsupportedError):
                 detail[WEB_UNSUPPORTED] = True

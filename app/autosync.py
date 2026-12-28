@@ -2,7 +2,7 @@
 
 三条路，按发的请求从少到多：
 1. 交易消息：`OrderFeed` 记下一笔新的卖出订单，或者卖出订单的状态变了，商品多半也变了（卖掉了、
-   退款后回到在售），隔 `trigger_delay` 同步一次商品列表；这段时间里又来了卡片也只同步一次；
+   退款后回到在售），隔 `trigger_delay` 同步一次商品列表。开了售出后自动上架时先马上确认一次；
 2. 打开页面：商品页、订单页打开时，上次同步已经超过 `stale_after`（或者从没同步过），
    就在后台同步一次；
 3. 定时兜底：每个账号每种同步按间隔跑，接住在闲鱼 App 里直接做的改动。默认商品 3 小时、
@@ -42,7 +42,8 @@ import httpx
 
 from app.accounts import Accounts, LoginState
 from app.db import Database, Row
-from app.items import ItemService, SyncResult
+from app.drafts import DraftService
+from app.items import ONLINE, ItemService, SyncResult
 from app.orders import OrderService, OrderSyncResult
 from xianyu_core.errors import InvalidInput, XianyuError
 from xianyu_core.order import BOUGHT, SOLD
@@ -59,6 +60,7 @@ MESSAGE = "message"
 MANUAL = "manual"
 
 HOUR = 3600.0
+RELIST_DELAYS = {"off": None, "immediate": 0.0, "after_1h": HOUR}
 DEFAULT_INTERVALS = {ITEMS: 3 * HOUR, SOLD: 1 * HOUR, BOUGHT: 12 * HOUR}
 # 页面上能选的间隔
 INTERVAL_CHOICES = (1 * HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, 24 * HOUR)
@@ -86,6 +88,7 @@ class JobStatus:
     last_result: dict[str, int]
     next_run_at: float | None
     running: bool
+    relist_mode: str
 
 
 def counts(result: SyncResult | OrderSyncResult) -> dict[str, int]:
@@ -105,6 +108,7 @@ class AutoSync:
         locks: Mapping[str, asyncio.Lock],
         items: ItemService,
         orders: OrderService,
+        drafts: DraftService,
         *,
         publish: Callable[[str, dict[str, Any]], None] | None = None,
         tick: float = TICK,
@@ -116,6 +120,7 @@ class AutoSync:
         self._locks = locks
         self._items = items
         self._orders = orders
+        self._drafts = drafts
         self._publish = publish
         self._tick = tick
         self._stale_after = stale_after
@@ -179,28 +184,44 @@ class AutoSync:
         *,
         enabled: bool | None = None,
         interval: float | None = None,
+        relist_mode: str | None = None,
     ) -> JobStatus:
         """开关这种同步、改定时的间隔。改了间隔从上次跑完的时间重新算下次。"""
         if job not in JOBS:
             raise InvalidInput(f"不认识的同步：{job}")
         if interval is not None and interval not in INTERVAL_CHOICES:
             raise InvalidInput("间隔只能选 1、3、6、12、24 小时")
+        if relist_mode is not None and (job != ITEMS or relist_mode not in RELIST_DELAYS):
+            raise InvalidInput("只能为商品选择关闭、立即上架或 1 小时后上架")
         current = self.status(account_id, job)
         enabled = current.enabled if enabled is None else enabled
+        if not enabled and relist_mode not in (None, "off"):
+            raise InvalidInput("请先开启商品自动同步")
+        mode = (relist_mode or current.relist_mode) if enabled else "off"
         next_run_at = current.next_run_at
         if interval is not None and current.last_run_at is not None:
             next_run_at = current.last_run_at + interval
-        self._db.execute(
-            """
-            INSERT INTO sync_jobs (account_id, job, enabled, interval, next_run_at)
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (account_id, job) DO UPDATE SET
-                enabled = excluded.enabled,
-                interval = COALESCE(excluded.interval, sync_jobs.interval),
-                next_run_at = excluded.next_run_at
-            """,
-            (account_id, job, enabled, interval, next_run_at),
-        )
+        with self._db.transaction():
+            self._db.execute(
+                """
+                INSERT INTO sync_jobs (account_id, job, enabled, interval, next_run_at, relist_mode)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (account_id, job) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    interval = COALESCE(excluded.interval, sync_jobs.interval),
+                    next_run_at = excluded.next_run_at,
+                    relist_mode = excluded.relist_mode
+                """,
+                (account_id, job, enabled, interval, next_run_at, mode),
+            )
+            if job == ITEMS and mode != current.relist_mode:
+                # 已经在等的按最初发现售出的时间重算。关闭直接取消，再开启不补发。
+                delay = RELIST_DELAYS[mode]
+                self._db.execute(
+                    "UPDATE items SET relist_at = relist_at - %s + %s"
+                    " WHERE account_id = %s AND relist_at IS NOT NULL",
+                    (RELIST_DELAYS[current.relist_mode], delay, account_id),
+                )
         self._notify(account_id, job)
         return self.status(account_id, job)
 
@@ -229,12 +250,12 @@ class AutoSync:
                 continue
             self._start(account_id, status.job, VISIT)
 
-    def later(self, account_id: str, job: str) -> None:
-        """过 trigger_delay 再同步一次（交易消息触发的）。已经排着的不再排。"""
+    def later(self, account_id: str, job: str, *, item_id: str | None = None) -> None:
+        """交易消息触发。开启自动上架后先同步一次，列表仍显示在售再延迟复查。"""
         key = (account_id, job)
         if not self.active or key in self._delayed:
             return
-        self._delayed[key] = self._spawn(self._after_delay(account_id, job))
+        self._delayed[key] = self._spawn(self._after_delay(account_id, job, item_id))
 
     async def run_due(self) -> list[tuple[str, str]]:
         """跑一轮到期的定时同步，一个账号一个账号、一种一种地跑。返回这一轮跑了的 (账号, 同步)。"""
@@ -244,7 +265,12 @@ class AutoSync:
                 if not status.enabled or status.running:
                     continue
                 if status.next_run_at and status.next_run_at > time.time():
-                    continue
+                    # 到点再拉一次列表确认状态，不用等下次定时同步。同步失败仍按原来的退避重试。
+                    if status.relist_mode == "off" or status.last_error:
+                        continue
+                    due = self._items.next_relist_at(account_id)
+                    if due is None or due > time.time():
+                        continue
                 # 每跑一种都再看一眼：前一种碰到风控、登录失效了，后面的就别发了
                 if self.paused(account_id):
                     break
@@ -257,9 +283,25 @@ class AutoSync:
 
     async def _sync(self, account_id: str, job: str, trigger: str) -> SyncResult | OrderSyncResult:
         if job == ITEMS:
-            return await self._items.sync(account_id)
+            mode = self.status(account_id, ITEMS).relist_mode
+            result = await self._items.sync(account_id, relist_delay=RELIST_DELAYS[mode])
+            if mode != "off":
+                await self._relist_due(account_id)
+            return result
         pages = {} if trigger == MANUAL else {"max_pages": AUTO_PAGES}
         return await self._orders.sync(account_id, job, **pages)
+
+    async def _relist_due(self, account_id: str) -> None:
+        """与本次同步共用账号锁，单件发布失败记在商品改动里，不影响同步结果。"""
+        while not self.paused(account_id):
+            item_id = self._items.claim_relist(account_id)
+            if item_id is None:
+                break
+            try:
+                draft = await self._drafts.relist_item(account_id, item_id, automatic=True)
+                await self._drafts.publish(account_id, draft.id, automatic=True)
+            except Exception:
+                log.exception("账号 %s：商品 %s 自动上架失败", account_id, item_id)
 
     def _mark(self, account_id: str, job: str) -> None:
         """记下"在跑"，推给页面。要在真正开始跑之前同步地记，免得连着两次打开页面各起一个。"""
@@ -296,8 +338,16 @@ class AutoSync:
         except Exception:
             log.exception("账号 %s：自动同步 %s 出错", account_id, job)
 
-    async def _after_delay(self, account_id: str, job: str) -> None:
+    async def _after_delay(self, account_id: str, job: str, item_id: str | None) -> None:
         try:
+            status = self.status(account_id, job)
+            if status.relist_mode != "off" and not status.running and not self.paused(account_id):
+                self._mark(account_id, job)
+                await self._quietly(account_id, job, MESSAGE)
+                # 交易消息有时比主页更新快。还在卖时，保留原本的延迟同步。
+                item = self._items.get(account_id, item_id) if item_id else None
+                if not item or not item.on_platform or item.status != ONLINE:
+                    return
             await asyncio.sleep(self._trigger_delay)
         finally:
             # 先撤掉再跑：跑的时候又来了卡片，要再排一次，不能当成已经排着
@@ -382,4 +432,5 @@ class AutoSync:
             last_result=json.loads(row.get("last_result") or "{}"),
             next_run_at=row.get("next_run_at"),
             running=(account_id, job) in self._running,
+            relist_mode=row.get("relist_mode", "off"),
         )

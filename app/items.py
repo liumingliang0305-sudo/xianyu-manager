@@ -31,6 +31,7 @@ from xianyu_core.item import ItemApi, ItemCard, ItemForm, cent_to_yuan
 T = TypeVar("T")
 
 ONLINE = 0
+SOLD_OUT = 1
 
 # pc.detail 的 itemDO 里的想要、浏览、收藏数，顺序和 save_stats 里一致
 STAT_KEYS = ("wantCnt", "browseCnt", "collectCnt")
@@ -70,6 +71,7 @@ class ItemRecord:
     on_platform: bool
     first_seen_at: float
     synced_at: float
+    relist_at: float | None = None
     # 闲鱼说这个商品网页端发布、编辑不了时，那次的原因（从改动记录里看，见 `web_blocked`）。
     # 只有 list 填，别的地方是 None
     web_blocked: str | None = None
@@ -123,7 +125,7 @@ class ItemService:
 
     # ---- 同步和查询 ----
 
-    async def sync(self, account_id: str) -> SyncResult:
+    async def sync(self, account_id: str, *, relist_delay: float | None = None) -> SyncResult:
         """把个人主页上的商品全部拉下来写进本地库。
 
         只翻列表。浏览数、收藏数列表里没有，本地存过的（`save_stats`）留着不动。
@@ -134,23 +136,64 @@ class ItemService:
 
         now = time.time()
         known = {
-            row["item_id"]: row["on_platform"]
+            row["item_id"]: row
             for row in self._db.execute(
-                "SELECT item_id, on_platform FROM items WHERE account_id = %s", (account_id,)
+                "SELECT item_id, on_platform, status, relist_at FROM items WHERE account_id = %s",
+                (account_id,),
             )
         }
         result = SyncResult()
         with self._db.transaction():
             for card in cards:
-                self._upsert(account_id, card, now)
+                # 只认在售 → 已卖出。首次同步的历史商品、手动下架、列表里消失都不算。
+                # 重复同步不重置倒计时，退款回到在售时取消。
+                old = known.get(card.item_id)
+                relist_at = None
+                if (
+                    relist_delay is not None
+                    and card.status == SOLD_OUT
+                    and old
+                    and old["on_platform"]
+                ):
+                    relist_at = now + relist_delay if old["status"] == ONLINE else old["relist_at"]
+                self._upsert(account_id, card, now, relist_at)
                 (result.updated if card.item_id in known else result.added).append(card.item_id)
             seen = {card.item_id for card in cards}
-            result.gone = [i for i, on in known.items() if on and i not in seen]
+            result.gone = [i for i, row in known.items() if row["on_platform"] and i not in seen]
             self._db.executemany(
-                "UPDATE items SET on_platform = false WHERE account_id = %s AND item_id = %s",
+                "UPDATE items SET on_platform = false, relist_at = NULL"
+                " WHERE account_id = %s AND item_id = %s",
                 [(account_id, item_id) for item_id in result.gone],
             )
         return result
+
+    def cancel_relist(self, account_id: str, item_id: str) -> None:
+        self._db.execute(
+            "UPDATE items SET relist_at = NULL"
+            " WHERE account_id = %s AND item_id = %s AND relist_at IS NOT NULL",
+            (account_id, item_id),
+        )
+
+    def next_relist_at(self, account_id: str) -> float | None:
+        row = self._db.execute(
+            "SELECT min(relist_at) AS due FROM items WHERE account_id = %s", (account_id,)
+        ).fetchone()
+        return row["due"]
+
+    def claim_relist(self, account_id: str) -> str | None:
+        """只取到期后同步确认仍已卖出的商品。先清待办再请求平台，避免超时、重启后重复发布。"""
+        row = self._db.execute(
+            """
+            UPDATE items SET relist_at = NULL WHERE account_id = %s AND relist_at IS NOT NULL
+              AND item_id = (
+                SELECT item_id FROM items WHERE account_id = %s AND on_platform
+                    AND status = %s AND relist_at <= synced_at
+                ORDER BY relist_at, item_id LIMIT 1
+            ) RETURNING item_id
+            """,
+            (account_id, account_id, SOLD_OUT),
+        ).fetchone()
+        return row["item_id"] if row else None
 
     def list(
         self, account_id: str, *, status: int | None = None, include_gone: bool = False
@@ -293,7 +336,8 @@ class ItemService:
             )
         with self._db.transaction():
             self._db.execute(
-                "UPDATE items SET on_platform = false WHERE account_id = %s AND item_id = %s",
+                "UPDATE items SET on_platform = false, relist_at = NULL"
+                " WHERE account_id = %s AND item_id = %s",
                 (account_id, item_id),
             )
 
@@ -371,7 +415,9 @@ class ItemService:
         self.log_op(account_id, item_id, action, detail, error=None)
         return result
 
-    def _upsert(self, account_id: str, card: ItemCard, now: float) -> None:
+    def _upsert(
+        self, account_id: str, card: ItemCard, now: float, relist_at: float | None = None
+    ) -> None:
         """列表里的一条写进本地库。浏览数、收藏数列表里没有，已经存过的不动。
 
         想要人数列表里只有"N人想要"的标签，没人想要时没有标签（解析出来是 None），这时留着插件
@@ -380,8 +426,9 @@ class ItemService:
         self._db.execute(
             """
             INSERT INTO items (account_id, item_id, title, price_cent, status, category_id,
-                               pic_url, want_count, on_platform, first_seen_at, synced_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, true, %s, %s)
+                               pic_url, want_count, on_platform, first_seen_at, synced_at,
+                               relist_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, true, %s, %s, %s)
             ON CONFLICT (account_id, item_id) DO UPDATE SET
                 title = excluded.title,
                 price_cent = excluded.price_cent,
@@ -390,7 +437,8 @@ class ItemService:
                 pic_url = excluded.pic_url,
                 want_count = COALESCE(excluded.want_count, items.want_count),
                 on_platform = true,
-                synced_at = excluded.synced_at
+                synced_at = excluded.synced_at,
+                relist_at = excluded.relist_at
             """,
             (
                 account_id,
@@ -403,6 +451,7 @@ class ItemService:
                 card.want_count,
                 now,
                 now,
+                relist_at,
             ),
         )
 

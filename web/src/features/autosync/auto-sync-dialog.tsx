@@ -26,6 +26,7 @@ import {
   type AutoSyncState,
   type SyncJob,
   type SyncJobStatus,
+  type SyncSettings,
   type SyncTrigger,
 } from "@/lib/api"
 import { shortTime } from "@/lib/format"
@@ -38,6 +39,12 @@ const JOB_LABEL: Record<SyncJob, string> = {
   sold: "卖出的订单",
   bought: "买到的订单",
 }
+
+const RELIST_OPTIONS = [
+  { value: "off", label: "关闭" },
+  { value: "immediate", label: "立即上架" },
+  { value: "after_1h", label: "1 小时后上架" },
+] as const
 
 const JOB_HINT: Record<SyncJob, string> = {
   items: "主页上的商品列表。卖出的订单有变化（交易消息）时也同步一次；浏览数、收藏数不在列表里，由浏览器插件在商品页上拿",
@@ -110,10 +117,15 @@ function JobRow({
   state: AutoSyncState
 }) {
   const configure = useConfigureAutoSync(account)
-  const change = (body: { enabled?: boolean; interval?: number }) =>
+  const change = (body: SyncSettings) =>
     configure.mutate(
       { job: status.job, ...body },
-      { onError: (error) => toast.error(errorMessage(error)) },
+      {
+        onSuccess: () => {
+          if (body.relist_mode) toast.success("已保存售出后的上架设置")
+        },
+        onError: (error) => toast.error(errorMessage(error)),
+      },
     )
   const id = `auto-sync-${status.job}`
   return (
@@ -162,6 +174,41 @@ function JobRow({
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
+      {status.job === "items" && (
+        <fieldset
+          className="min-w-0 border-t"
+          disabled={!status.enabled || configure.isPending}
+          aria-describedby="relist-hint"
+        >
+          <legend className="float-left w-full pt-2 text-sm font-medium">售出后自动上架</legend>
+          <p id="relist-hint" className="clear-both pt-0.5 text-xs text-muted-foreground">
+            {status.enabled
+              ? "同步发现商品从在售变为已卖出后，按原样发布为新商品。手动下架不触发。"
+              : "请先开启商品自动同步。"}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+            {RELIST_OPTIONS.map(({ value, label }) => (
+              <label
+                key={value}
+                className="flex min-h-8 cursor-pointer items-center gap-1.5 text-sm has-disabled:cursor-default has-disabled:text-muted-foreground"
+              >
+                <input
+                  type="radio"
+                  name="relist-mode"
+                  className="size-4 accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2"
+                  value={value}
+                  checked={status.relist_mode === value}
+                  onChange={() => change({ relist_mode: value })}
+                />
+                {label}
+              </label>
+            ))}
+          </div>
+          {status.relist_mode !== "off" && (
+            <p className="text-xs text-muted-foreground">关闭自动上架或商品同步会取消等待中的上架任务。</p>
+          )}
+        </fieldset>
+      )}
     </div>
   )
 }
@@ -200,7 +247,7 @@ function AutoSyncDialog({ account, onClose }: { account: string; onClose: () => 
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle>自动同步</DialogTitle>
+          <DialogTitle>自动同步与上架</DialogTitle>
           <DialogDescription>
             交易消息来了、打开页面时数据超过 15 分钟没更新、到了定时的时间，后台都会同步这个账号。
             手动同步随时可以点，点过以后定时的往后顺延。
@@ -217,15 +264,18 @@ export function AutoSyncButton({ account, job }: { account: string; job: SyncJob
   const [open, setOpen] = useState(false)
   const state = useAutoSync(account).data
   const status = state?.jobs.find((j) => j.job === job)
-  let label = "自动同步"
+  const title = job === "items" ? "自动同步与上架" : "自动同步"
+  let label = title
   let warn = false
   if (state && status) {
-    if (!state.active) label = "自动同步：未开"
-    else if (!status.enabled) label = "自动同步：关"
+    if (!state.active) label = `${title}：未开`
+    else if (!status.enabled) label = `${title}：关`
     else if (state.paused) {
-      label = "自动同步：暂停"
+      label = `${title}：暂停`
       warn = true
-    } else label = `自动同步：${every(status.interval)}`
+    } else if (status.relist_mode === "immediate") label = "自动同步 · 售出后立即上架"
+    else if (status.relist_mode === "after_1h") label = "自动同步 · 售出 1 小时后上架"
+    else label = `${title}：${every(status.interval)}`
   }
   return (
     <>
