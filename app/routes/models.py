@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from app.images import ImageLayout
 
 
 class SignInIn(BaseModel):
@@ -98,6 +100,15 @@ class SearchIn(BaseModel):
     min_price: str | None = None  # 元，空表示不限
     max_price: str | None = None
     filters: list[str] = []  # 见 QUICK_FILTERS
+
+
+class ItemLinkIn(BaseModel):
+    text: str = Field(max_length=4096)
+
+
+class StashDraftIn(BaseModel):
+    images: list[str] = Field(min_length=1, max_length=9)
+    layout: ImageLayout = "original"
 
 
 class StashIn(BaseModel):

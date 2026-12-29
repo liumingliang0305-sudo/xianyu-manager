@@ -48,6 +48,7 @@ import {
 import { Field, FieldError, Chip, ImageTile, PropertyRow } from "./draft-fields"
 import { AddressPicker } from "./draft-address-picker"
 import { DeleteDraftDialog } from "./draft-dialogs"
+import { AppHandoff } from "./app-handoff"
 import { PriceGuardDialog } from "./price-guard-dialog"
 
 /** 正在编辑的草稿。表单停手 0.8 秒自动保存；推荐分类、发布前先把没保存的存掉。 */
@@ -212,6 +213,7 @@ export function EditableDraft({
   }
 
   const lacks = missing(draft, form)
+  const appOnly = draft.web_unsupported || draft.unsupported.length > 0
   // 发布按钮旁边说为什么还不能点
   const blockers = [
     ...(lacks.length ? [`还差：${lacks.join("、")}`] : []),
@@ -387,7 +389,7 @@ export function EditableDraft({
           {draft.unsupported.length > 0 && (
             <Callout tone="warning" title={`这个分类网页端不支持${editing ? "编辑" : "发布"}`}>
               <p>
-                要填{draft.unsupported.join("、")}。换个分类试试，或者去闲鱼 App {editing ? "改" : "发"}。
+                要填{draft.unsupported.join("、")}。请核对分类，或在闲鱼 App 里操作。
               </p>
             </Callout>
           )}
@@ -535,7 +537,9 @@ export function EditableDraft({
       </div>
 
       <div className="flex flex-col gap-3 border-t px-6 py-4">
-        {draft.error && (
+        {appOnly ? (
+          <AppHandoff account={account} draft={draft} description={form.description} />
+        ) : draft.error && (
           <Callout tone="negative" title={editing ? "上次保存到闲鱼失败" : "上次发布失败"}>
             <p>{draft.error}</p>
           </Callout>
@@ -555,11 +559,12 @@ export function EditableDraft({
           <Button
             onClick={() => void runPublish()}
             disabled={
-              busy || lacks.length > 0 || invalid || descOver > 0 || draft.unsupported.length > 0
+              labelBusy || save.isPending || addImage.isPending || removeImage.isPending ||
+              lacks.length > 0 || invalid || descOver > 0 || appOnly
             }
           >
             {busy ? <Loader2Icon className="animate-spin" /> : editing ? <SaveIcon /> : <SendIcon />}
-            {editing ? (busy ? "保存中…" : "保存到闲鱼") : busy ? "发布中…" : "发布到闲鱼"}
+            {appOnly ? "请在闲鱼 App 操作" : editing ? (busy ? "保存中…" : "保存到闲鱼") : busy ? "发布中…" : "发布到闲鱼"}
           </Button>
         </div>
       </div>

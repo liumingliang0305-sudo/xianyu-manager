@@ -46,6 +46,7 @@ from app import wordcheck
 from app.accounts import Accounts
 from app.db import Database, Row
 from app.images import (
+    ImageLayout,
     ImageStore,
     StoredImage,
     drop_unused,
@@ -54,6 +55,8 @@ from app.images import (
     stage_images,
 )
 from app.items import ONLINE, WEB_UNSUPPORTED, ItemService
+from app.stash import StashedItem, fetch_stash_image
+from app.webpage import public_client
 from xianyu_core.errors import InvalidInput, MtopError, WebUnsupportedError, XianyuError
 from xianyu_core.item import (
     ItemApi,
@@ -62,6 +65,7 @@ from xianyu_core.item import (
     image_from_detail,
     post_fee_from_detail,
 )
+from xianyu_core.mtop import LEGACY_WEB_UNSUPPORTED_TEXT, WEB_UNSUPPORTED_TEXT
 from xianyu_core.publish import (
     BADWORDS_API,
     CATEGORY,
@@ -273,6 +277,10 @@ class Draft:
             )
         return result
 
+    @property
+    def web_unsupported(self) -> bool:
+        return self.error in (WEB_UNSUPPORTED_TEXT, LEGACY_WEB_UNSUPPORTED_TEXT)
+
     def unsupported(self) -> list[str]:
         return unsupported_cards(self.cards)
 
@@ -319,6 +327,7 @@ class DraftService:
         *,
         images: list[DraftImage] | None = None,
         pdd_goods_id: str | None = None,
+        price_cent: int | None = None,
     ) -> Draft:
         """新建一个草稿，默认是空的。发货地沿用这个账号最近一个选过发货地的草稿。
 
@@ -339,18 +348,49 @@ class DraftService:
             now = time.time()
             row = self._db.execute(
                 "INSERT INTO drafts (account_id, description, images, address, pdd_goods_id,"
-                " created_at, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *",
+                " price_cent, created_at, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
+                " RETURNING *",
                 (
                     account_id,
                     _description(description),
                     _images_json(images),
                     last["address"] if last else None,
                     pdd_goods_id,
+                    price_cent,
                     now,
                     now,
                 ),
             ).fetchone()
         return Draft.from_row(row)
+
+    async def create_from_stash(
+        self, account_id: str, item: StashedItem, urls: list[str], layout: ImageLayout
+    ) -> Draft:
+        available = item.images or ([item.pic_url] if item.pic_url else [])
+        if not 1 <= len(urls) <= MAX_IMAGES or len(set(urls)) != len(urls):
+            raise InvalidInput("请选择 1 到 9 张不同的图片")
+        if not set(urls) <= set(available):
+            raise InvalidInput("图片不在这件暂存商品里，请刷新后重新选择")
+        images = []
+        with stage_images(self._images) as staged:
+            async with public_client() as client:
+                for index, url in enumerate(urls, 1):
+                    try:
+                        data = await fetch_stash_image(client, url)
+                        stored = await staged.save_async(data, layout)
+                    except (httpx.HTTPError, InvalidInput) as exc:
+                        raise InvalidInput(f"第 {index} 张图片无法导入，请重试或换一张") from exc
+                    if any(img.sha == stored.sha for img in images):
+                        raise InvalidInput(f"第 {index} 张图片内容重复，请去掉后重试")
+                    images.append(DraftImage(stored.sha, stored.width, stored.height))
+            with image_transaction(self._db):
+                publish_images(staged, self._images)
+                return self.create(
+                    account_id,
+                    item.description or item.title,
+                    images=images,
+                    price_cent=item.price_cent if item.price_cent > 0 else None,
+                )
 
     def update(
         self,
@@ -473,7 +513,10 @@ class DraftService:
         draft = self._editable(account_id, draft_id)
         if not draft.description.strip():
             raise InvalidInput("先写描述再推荐分类")
-        return await self._recommend(draft, draft.cards)
+        # 网页发布被拒后按描述重新推荐，避免一直继承上次手选的错误分类。
+        return await self._recommend(
+            draft, [] if draft.web_unsupported and not draft.origin else draft.cards
+        )
 
     async def choose(
         self, account_id: str, draft_id: int, property_id: str, keys: list[str]
@@ -888,11 +931,17 @@ class DraftService:
                 labels=labels,
                 category=draft.category if labels is not None else None,
             )
+        changed = any(
+            str((draft.category or {}).get(key)) != str(result.category.get(key))
+            for key in ("catId", "channelCatId")
+        )
         self._db.execute(
-            "UPDATE drafts SET cards = %s, category = %s, updated_at = %s WHERE id = %s",
+            "UPDATE drafts SET cards = %s, category = %s,"
+            " error = CASE WHEN %s THEN NULL ELSE error END, updated_at = %s WHERE id = %s",
             (
                 json.dumps(result.cards, ensure_ascii=False),
                 json.dumps(result.category, ensure_ascii=False),
+                draft.web_unsupported and changed,
                 time.time(),
                 draft.id,
             ),

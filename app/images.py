@@ -20,14 +20,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
 from xianyu_core.errors import InvalidInput
 
 if TYPE_CHECKING:
     from app.db import Database
+
+ImageLayout = Literal["original", "square", "portrait"]
 
 DEFAULT_DIR = Path("data/images")
 MAX_BYTES = 20 * 1024 * 1024  # 传进来的原图最大 20 MB
@@ -50,9 +52,9 @@ class ImageStore:
     def __init__(self, root: str | Path = DEFAULT_DIR):
         self.root = Path(root)
 
-    def save(self, data: bytes) -> StoredImage:
+    def save(self, data: bytes, layout: ImageLayout = "original") -> StoredImage:
         """转成 JPEG 存下来。不是图片、格式不支持、太大时抛 ValueError。"""
-        content, width, height = normalize(data)
+        content, width, height = normalize(data, layout)
         sha = hashlib.sha256(content).hexdigest()
         path = self.path(sha)
         if not path.exists():
@@ -63,8 +65,8 @@ class ImageStore:
             os.replace(tmp, path)
         return StoredImage(sha=sha, width=width, height=height)
 
-    async def save_async(self, data: bytes) -> StoredImage:
-        worker = asyncio.create_task(asyncio.to_thread(self.save, data))
+    async def save_async(self, data: bytes, layout: ImageLayout = "original") -> StoredImage:
+        worker = asyncio.create_task(asyncio.to_thread(self.save, data, layout))
         try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:
@@ -167,7 +169,7 @@ def expire_uploads(db: Database, store: ImageStore) -> None:
         drop_unused(db, store, [r["sha"] for r in rows])
 
 
-def normalize(data: bytes) -> tuple[bytes, int, int]:
+def normalize(data: bytes, layout: ImageLayout = "original") -> tuple[bytes, int, int]:
     """任意支持的图片 → (JPEG 内容, 宽, 高)。"""
     if len(data) > MAX_BYTES:
         raise InvalidInput(f"图片太大，最大 {MAX_BYTES // 1024 // 1024} MB")
@@ -178,6 +180,17 @@ def normalize(data: bytes) -> tuple[bytes, int, int]:
             img = ImageOps.exif_transpose(img)
             img.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)
             img = _flatten(img)
+            if layout != "original":
+                # 只裁背景，完整保留前景，避免截掉商品或长图上的文字。
+                size = (1200, 1200) if layout == "square" else (960, 1200)
+                background = ImageOps.fit(img, size).filter(ImageFilter.GaussianBlur(36))
+                photo = ImageOps.contain(
+                    img, (size[0] - 72, size[1] - 72), Image.Resampling.LANCZOS
+                )
+                background.paste(
+                    photo, ((size[0] - photo.width) // 2, (size[1] - photo.height) // 2)
+                )
+                img = background
             out = io.BytesIO()
             img.save(out, "JPEG", quality=QUALITY, optimize=True)
             return out.getvalue(), img.width, img.height

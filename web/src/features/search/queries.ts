@@ -14,7 +14,7 @@ import {
   type SearchItem,
   type StashItem,
 } from "@/lib/api"
-import { ExtensionError, fetchItemDetailViaExtension } from "@/lib/extension"
+import { ExtensionError, fetchItemDetailViaExtension, useExtension } from "@/lib/extension"
 
 /**
  * 搜索结果，一页一页往后加载。每页都会请求一次闲鱼，算当前账号的请求：
@@ -137,4 +137,23 @@ export function useFetchingDetails(): ReadonlySet<string> {
     select: (mutation) => (mutation.state.variables as { itemId: string } | undefined)?.itemId,
   })
   return new Set(ids.filter((id): id is string => Boolean(id)))
+}
+
+/** 链接命中暂存就直接用。当前搜索结果有这件时，没有插件也能用首图。 */
+export function useOpenItemLink() {
+  const edit = useEditStash()
+  const extension = useExtension()
+  return useMutation({
+    mutationFn: async ({ text, items, keyword }: { text: string; items: SearchItem[]; keyword: string }) => {
+      const { item_id: id, item } = await api.resolveItemLink(text)
+      if (item) return item
+      const card = items.find((it) => it.item_id === id)
+      if (card) return api.stashItem(card, keyword)
+      if (!extension)
+        throw new Error("这件商品还没暂存。请在 Chrome 启用闲鱼插件，或先搜商品名称并暂存，再用首图建草稿")
+      return api.importItemDetail(id, await fetchItemDetailViaExtension(id))
+    },
+    onSuccess: (item) => edit(withItem(item)),
+    onError: (error) => toast.error(errorMessage(error), { duration: 8000 }),
+  })
 }

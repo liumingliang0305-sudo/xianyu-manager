@@ -24,6 +24,7 @@ import { count, parseYuan, timeAgo } from "@/lib/format"
 
 import {
   useFetchStashDetail,
+  useOpenItemLink,
   useSearch,
   useStash,
   useStashItem,
@@ -41,6 +42,8 @@ const SORTS: { value: SearchSort; label: string }[] = [
   { value: "active", label: "最近活跃" },
   { value: "credit", label: "信用排序" },
 ]
+
+const LINK = /https?:\/\//i
 
 const DAYS = [1, 3, 7, 14]
 
@@ -110,10 +113,12 @@ function SearchForm({
   initial,
   pending,
   onSearch,
+  onLink,
 }: {
   initial: SearchConditions | null
   pending: boolean
   onSearch: (conditions: SearchConditions) => void
+  onLink: (text: string) => void
 }) {
   const [draft, setDraft] = useState<SearchConditions>(initial ?? BLANK)
   const [errors, setErrors] = useState<{ keyword?: string; price?: string }>({})
@@ -134,7 +139,7 @@ function SearchForm({
   const change = (patch: Partial<SearchConditions>) => {
     const next = { ...draft, ...patch }
     setDraft(next)
-    if (initial) submit(next)
+    if (initial && !LINK.test(next.keyword)) submit(next)
   }
 
   const toggle = (filter: SearchFilter) =>
@@ -150,7 +155,9 @@ function SearchForm({
       noValidate
       onSubmit={(e) => {
         e.preventDefault()
-        submit(draft)
+        if (pending) return
+        if (LINK.test(draft.keyword)) onLink(draft.keyword)
+        else submit(draft)
       }}
       className="flex flex-col gap-3 border-b px-4 py-4"
     >
@@ -159,7 +166,7 @@ function SearchForm({
           <SearchInput
             value={draft.keyword}
             onChange={(e) => setDraft({ ...draft, keyword: e.target.value })}
-            placeholder="搜闲鱼上的商品，比如 机械键盘…"
+            placeholder="搜商品名称，或粘贴闲鱼商品链接…"
             aria-label="搜索词"
             aria-invalid={errors.keyword ? true : undefined}
             aria-describedby={errors.keyword ? "search-keyword-error" : undefined}
@@ -173,7 +180,7 @@ function SearchForm({
         </div>
         <Button type="submit" disabled={pending}>
           {pending ? <Loader2Icon className="animate-spin" /> : <SearchIcon />}
-          搜索
+          {LINK.test(draft.keyword) ? "打开商品" : "搜索"}
         </Button>
       </div>
 
@@ -339,15 +346,16 @@ export function SearchPage() {
   const total = search.data?.pages[0]?.total
   const { stash, stashed, toggle } = useStashToggle(conditions?.keyword ?? "")
   const stashCount = stash.data?.length
+  const link = useOpenItemLink()
 
   let body
   if (view === "stash")
     body = <StashPanel onSearch={(keyword) => setParams(writeConditions({ ...BLANK, keyword }))} />
   else if (!conditions)
     body = (
-      <EmptyState title="输入要搜的词">
-        搜的是闲鱼上所有卖家的在售商品，每翻一页用当前账号请求一次闲鱼。想留着以后用的点「暂存」，
-        装了浏览器插件会顺带从你的 Chrome 里拿完整描述和全部图片
+      <EmptyState title="搜商品或粘贴闲鱼链接">
+        搜到商品后点「暂存」，在暂存详情里选图做同款。也可以直接粘贴闲鱼链接，
+        首次读取未暂存的商品需要 Chrome 插件。
       </EmptyState>
     )
   else if (search.isPending) body = <RowsSkeleton rows={6} height="h-14" />
@@ -431,7 +439,11 @@ export function SearchPage() {
             <SearchForm
               key={params.toString()}
               initial={conditions}
-              pending={search.isFetching && !search.isFetchingNextPage}
+              pending={link.isPending || (search.isFetching && !search.isFetchingNextPage)}
+              onLink={(text) => link.mutate(
+                { text, items, keyword: conditions?.keyword ?? "" },
+                { onSuccess: (item) => setParams({ view: "stash", item: item.item_id }) },
+              )}
               onSearch={(next) => setParams(writeConditions(next))}
             />
           )}

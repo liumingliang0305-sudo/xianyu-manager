@@ -48,7 +48,9 @@ SIGN_CODES = frozenset({"FAIL_SYS_ILLEGAL_REQUEST", "FAIL_SYS_SIGN_ERROR"})
 # 这个商品网页端发布、编辑不了（图书这类分类），发布和编辑接口都会回。平台原话是
 # "该商品暂不支持网页发布，请到闲鱼APP发布"
 WEB_UNSUPPORTED_CODES = frozenset({"FAIL_BIZ_PC_NOT_SUPPORT_PUBLISH_OR_EDIT"})
-WEB_UNSUPPORTED_TEXT = (
+WEB_UNSUPPORTED_TEXT = "闲鱼暂不支持在网页端发布或编辑这件商品，请到闲鱼 App 里操作"
+# 旧版草稿只保存了错误文案。
+LEGACY_WEB_UNSUPPORTED_TEXT = (
     "闲鱼不让在网页端发布、编辑这个商品（图书这类分类只能在 App 里发），请到闲鱼 App 里操作"
 )
 

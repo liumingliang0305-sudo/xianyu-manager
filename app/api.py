@@ -44,7 +44,9 @@
   可建草稿（挑图和拼多多一样）或带进 AI 对话。
 - 搜索暂存（app/stash.py）：搜索页上点「暂存」把搜索结果里的一条存下来（POST /api/search/stash），
   按用户存、名下账号共用。商品详情后台不拉（pc.detail 看别人的商品一调就要滑块），浏览器插件在用户
-  自己的 Chrome 里拿到交给页面，页面发到 POST /api/search/stash/{item_id}/detail。都不请求闲鱼。
+  自己的 Chrome 里拿到交给页面，页面发到 POST /api/search/stash/{item_id}/detail。
+  POST /api/search/link 识别商品链接，首次从链接暂存由插件提供详情（.../{item_id}/import）。
+  POST /api/accounts/{id}/search/stash/{item_id}/draft 按选择的顺序和版式导入图片，生成同款草稿。
 - AI 助手（app/agent.py）：/api/agent/chats 开对话时可选带上一个拼多多货源、一个第三方货源、
   一件暂存和一个提示词模板，
   POST .../chats/{id}/messages 发一条，回复用 Server-Sent Events 一段段推回来（delta），

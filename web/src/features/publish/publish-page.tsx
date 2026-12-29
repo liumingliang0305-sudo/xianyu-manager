@@ -51,6 +51,8 @@ function DraftRow({
   const title = firstLine(draft.description)
   let status
   if (draft.item_id) status = <StatusPill tone="positive">已发布</StatusPill>
+  else if (draft.web_unsupported || draft.unsupported.length > 0)
+    status = <StatusPill tone="warning">需用 App</StatusPill>
   else if (draft.error) status = <StatusPill tone="negative">发布失败</StatusPill>
   else status = <StatusPill tone="neutral">{draft.relist_item_id ? "重新上架" : "草稿"}</StatusPill>
   return (

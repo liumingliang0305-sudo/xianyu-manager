@@ -19,8 +19,13 @@ import json
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
 
 from app.db import Database, Row
+from app.images import MAX_BYTES
+from app.webpage import canonical_url, fetch, host_in
 from xianyu_core.constants import WEB_HOST
 from xianyu_core.errors import InvalidInput
 from xianyu_core.item import ItemDetail
@@ -197,6 +202,17 @@ class StashService:
         assert row is not None
         return StashedItem.from_row(row), bool(row["added"])
 
+    def import_detail(self, user_id: int, item_id: str, item: dict[str, Any]) -> StashedItem:
+        """从链接首次导入时没有搜索卡片。详情校验失败时不留下空记录。"""
+        with self._db.transaction():
+            if not self.find(user_id, item_id):
+                title = _text(item.get("title")) or _text(item.get("desc"))
+                self.save(
+                    user_id,
+                    StashedItem.clean({"item_id": item_id, "title": title, "price_cent": 0}),
+                )
+            return self.save_detail(user_id, item_id, item)
+
     def save_detail(self, user_id: int, item_id: str, item: dict[str, Any]) -> StashedItem:
         """存浏览器插件拿到的商品详情（pc.detail 返回的 itemDO，插件挑过字段）。
 
@@ -209,6 +225,10 @@ class StashService:
             detail = ItemDetail.parse({"itemDO": item})
         except (TypeError, ValueError, KeyError, AttributeError) as exc:
             raise InvalidInput(f"商品详情的格式不对：{exc}") from None
+        if not isinstance(detail.desc, str) or any(
+            not isinstance(url, str) for url in detail.image_urls
+        ):
+            raise InvalidInput("商品详情的描述或图片格式不对")
         row = self._db.execute(
             "UPDATE search_stash SET description = %s, images = %s, browse_count = %s,"
             " collect_count = %s, status = %s, status_text = %s, detail_at = %s,"
@@ -261,3 +281,24 @@ def _tags(values: Any) -> list[str]:
         return []
     tags = [t for v in values if (t := _text(v, MAX_TAG))]
     return tags[:MAX_TAGS]
+
+
+def _cdn_image(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.scheme == "https" and host_in(parts.hostname, ("alicdn.com", "tbcdn.cn"))
+
+
+async def fetch_stash_image(client: httpx.AsyncClient, url: str) -> bytes:
+    """只读闲鱼图床，逐跳检查；HEIC 用图床提供的 JPEG 版本。"""
+    url = canonical_url(url)
+    parts = urlsplit(url)
+    path = parts.path
+    if path.lower().endswith((".heic", ".heif", ".avif")):
+        path += "_1200x1200.jpg"
+    url = parts._replace(scheme="https", path=path).geturl()
+    result = await fetch(
+        client, url, kind="image", max_bytes=MAX_BYTES, stop=lambda u: not _cdn_image(u)
+    )
+    if not result.data:
+        raise InvalidInput("只支持闲鱼图床的图片")
+    return result.data

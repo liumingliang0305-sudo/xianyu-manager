@@ -4,6 +4,7 @@ import {
   ExternalLinkIcon,
   ImageOffIcon,
   Loader2Icon,
+  ImagesIcon,
   RefreshCwIcon,
 } from "lucide-react"
 import { useState, type ReactNode } from "react"
@@ -22,6 +23,8 @@ import {
 import type { StashItem } from "@/lib/api"
 import { count, dateTime, thumb, yuan } from "@/lib/format"
 import { cn } from "@/lib/utils"
+
+import { StashDraftPicker } from "./stash-draft-picker"
 
 function Block({ title, aside, children }: { title: string; aside?: ReactNode; children: ReactNode }) {
   return (
@@ -170,6 +173,7 @@ export function StashDetailSheet({
   onClose: () => void
   onRemove: () => void
 }) {
+  const [picking, setPicking] = useState(false)
   const hasDetail = item.detail_at != null
   const images = item.images.length > 0 ? item.images : item.pic_url ? [item.pic_url] : []
   const tags = [item.free_ship ? "包邮" : "", ...item.tags].filter(Boolean)
@@ -196,6 +200,15 @@ export function StashDetailSheet({
 
         <div className="flex flex-col gap-5 p-4">
           {!hasDetail && <NoDetail extension={extension} fetching={fetching} onFetch={onFetch} />}
+
+          {images.length > 0 && (
+            <Button onClick={() => setPicking(true)} disabled={fetching}>
+              <ImagesIcon />选图做同款
+            </Button>
+          )}
+          {picking && (
+            <StashDraftPicker item={item} urls={images} onClose={() => setPicking(false)} />
+          )}
 
           {images.length > 0 && <Gallery key={`${item.item_id}-${images.length}`} images={images} />}
 

@@ -103,6 +103,7 @@ export interface Draft {
   labels: { name: string; value: string }[]
   /** 网页端不支持发布的东西（要填 3C 证书编号之类），有就发不了 */
   unsupported: string[]
+  web_unsupported: boolean
   /** 本地词表查保存的描述，按位置排 */
   word_hits: WordHit[]
   platform_words: PlatformWords

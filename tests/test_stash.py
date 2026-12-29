@@ -1,6 +1,6 @@
 import httpx
 import pytest
-from fakes import PASSWORD, UNB, add_user, sign_in
+from fakes import PASSWORD, UNB, add_user, png, sign_in
 from fastapi.testclient import TestClient
 
 from app.api import create_app
@@ -222,3 +222,91 @@ def test_detail_needs_a_stashed_item_of_this_user(client, database_url):
     resp = client.post(f"{URL}/1001/detail", json={"item": item_do()}, headers=other)
     assert resp.json()["code"] == "stash_not_found"
     assert client.get(URL).json()["items"][0]["detail_at"] is None
+
+
+LINK = "/api/search/link"
+DRAFT = f"/api/accounts/{UNB}/search/stash/1001/draft"
+
+
+def test_link_resolves_own_stash_only(client, database_url):
+    card_url = "https://www.goofish.com/item?spm=abc&id=1001"
+    body = {"text": f"【闲鱼】{card_url} 点击打开"}
+    assert client.post(LINK, json=body).json() == {"item_id": "1001", "item": None}
+    client.post(URL, json=card())
+    assert client.post(LINK, json=body).json()["item"]["title"] == card()["title"]
+    for bad in ("https://goofish.com.test/item?id=1001", "https://goofish.com/item?id=1&id=2"):
+        assert client.post(LINK, json={"text": bad}).status_code == 400
+    add_user(database_url, username="other", accounts=["43"])
+    sign_in(client, username="other")
+    assert client.post(LINK, json=body).json()["item"] is None
+    assert client.post(DRAFT, json={"images": [card()["pic_url"]]}).status_code == 404
+
+
+@pytest.fixture
+def cdn(monkeypatch):
+    from app import drafts, stash_links, webpage
+
+    seen = []
+
+    async def public_ip(url):
+        return "1.2.3.4"
+
+    def respond(request):
+        seen.append(str(request.url))
+        if request.url.host == "m.tb.cn":
+            return httpx.Response(302, headers={"location": "https://www.goofish.com/item?id=1001"})
+        if "redirect" in request.url.path:
+            return httpx.Response(302, headers={"location": "https://untrusted.test/1.jpg"})
+        assert request.url.host == "img.alicdn.com" and request.url.scheme == "https"
+        data = png("blue", (40, 90)) if "2.jpg" in request.url.path else png()
+        return httpx.Response(200, headers={"content-type": "image/png"}, content=data)
+
+    def mock_client():
+        return webpage.public_client(httpx.MockTransport(respond))
+
+    monkeypatch.setattr(webpage, "public_url", public_ip)
+    monkeypatch.setattr(drafts, "public_client", mock_client)
+    monkeypatch.setattr(stash_links, "public_client", mock_client)
+    return seen
+
+
+def test_short_link_and_first_import_are_atomic(client, cdn):
+    assert client.post(LINK, json={"text": "https://m.tb.cn/h.test"}).json()["item_id"] == "1001"
+    assert cdn == ["https://m.tb.cn/h.test"]
+    url = f"{URL}/1001/import"
+    assert client.post(url, json={"item": item_do(itemId=1002)}).status_code == 400
+    assert client.get(URL).json()["items"] == []
+    item = client.post(url, json={"item": item_do()}).json()
+    assert item["price_cent"] == 32000
+    assert item["description"] == item_do()["desc"]
+    assert len(item["images"]) == 2
+    draft = client.post(DRAFT, json={"images": item["images"][::-1]}).json()
+    assert [(i["width"], i["height"]) for i in draft["images"]] == [(40, 90), (80, 60)]
+    assert draft["description"] == item["description"] and draft["price_cent"] == 32000
+
+
+@pytest.mark.parametrize(("layout", "size"), [("square", (1200, 1200)), ("portrait", (960, 1200))])
+def test_stash_cover_to_draft_without_plugin(client, cdn, platform, layout, size):
+    item = client.post(URL, json=card()).json()["item"]
+    draft = client.post(DRAFT, json={"images": [item["pic_url"]], "layout": layout}).json()
+    assert draft["description"] == item["title"]
+    assert draft["price_cent"] == item["price_cent"]
+    assert not draft["item_id"] and not platform.published
+    [image] = draft["images"]
+    assert (image["width"], image["height"]) == size and image["url"] is None
+    assert cdn == [f"https://{IMG}/1.heic_1200x1200.jpg"]
+    client.delete(f"{URL}/1001")
+    url = f"/api/accounts/{UNB}/drafts/{draft['id']}/images/{image['sha']}"
+    assert client.get(url).content.startswith(b"\xff\xd8")
+
+
+def test_stash_rejects_unselected_and_offsite_images_without_partial_draft(client, cdn, tmp_path):
+    for bad in ["https://img.alicdn.com.evil.test/x.jpg", f"https://{IMG}/redirect.jpg"]:
+        item = item_do(imageInfos=[{"url": f"https://{IMG}/1.jpg"}, {"url": bad}])
+        saved = client.post(f"{URL}/1001/import", json={"item": item}).json()
+        urls = saved["images"]
+        for selection in [[urls[0], urls[0]], [f"https://{IMG}/other.jpg"], urls]:
+            assert client.post(DRAFT, json={"images": selection}).status_code == 400
+        assert not list((tmp_path / "images").iterdir())
+    assert cdn == [f"https://{IMG}/1.jpg", f"https://{IMG}/1.jpg", f"https://{IMG}/redirect.jpg"]
+    assert client.get(f"/api/accounts/{UNB}/drafts").json()["drafts"] == []

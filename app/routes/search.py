@@ -5,10 +5,11 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
-from app.routes.dependencies import account, current_user, stash
-from app.routes.models import SearchIn, StashDetailIn, StashIn
-from app.routes.views import _stashed, _yuan_or_none
-from app.stash import StashedItem
+from app.routes.dependencies import account, current_user, drafts, stash
+from app.routes.models import ItemLinkIn, SearchIn, StashDetailIn, StashDraftIn, StashIn
+from app.routes.views import _draft, _stashed, _yuan_or_none
+from app.stash import StashedItem, StashNotFoundError
+from app.stash_links import resolve_item_link
 from xianyu_core.search import SearchQuery
 
 router = APIRouter(dependencies=[Depends(current_user)])
@@ -64,3 +65,28 @@ async def save_stash_detail(request: Request, item_id: str, body: StashDetailIn)
 async def remove_stash(request: Request, item_id: str) -> dict[str, Any]:
     """移出暂存。本来就不在的也算成功（连点两下不报错）。"""
     return {"removed": stash(request).remove(request.state.user.id, item_id)}
+
+
+@router.post("/api/search/link")
+async def resolve_link(request: Request, body: ItemLinkIn) -> dict[str, Any]:
+    item_id = await resolve_item_link(body.text)
+    saved = stash(request).find(request.state.user.id, item_id)
+    return {"item_id": item_id, "item": _stashed(saved) if saved else None}
+
+
+@router.post("/api/search/stash/{item_id}/import")
+async def import_link(request: Request, item_id: str, body: StashDetailIn) -> dict[str, Any]:
+    return _stashed(stash(request).import_detail(request.state.user.id, item_id, body.item))
+
+
+@router.post("/api/accounts/{account_id}/search/stash/{item_id}/draft")
+async def draft_from_stash(
+    request: Request, account_id: str, item_id: str, body: StashDraftIn
+) -> dict[str, Any]:
+    account_id = account(request, account_id)
+    item = stash(request).find(request.state.user.id, item_id)
+    if item is None:
+        raise StashNotFoundError("暂存里没有这件商品")
+    return _draft(
+        await drafts(request).create_from_stash(account_id, item, body.images, body.layout)
+    )

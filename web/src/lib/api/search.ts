@@ -1,4 +1,7 @@
 import { request } from "./client"
+import type { Draft } from "./drafts"
+
+export type ImageLayout = "original" | "square" | "portrait"
 
 /** 搜索排序，空串是综合 */
 export type SearchSort = "" | "active" | "credit" | "reduce" | "new" | "price_asc" | "price_desc"
@@ -94,6 +97,24 @@ export const searchApi = {
     request<StashItem>(`/search/stash/${encodeURIComponent(itemId)}/detail`, {
       method: "POST",
       body: JSON.stringify({ item }),
+    }),
+
+  resolveItemLink: (text: string) =>
+    request<{ item_id: string; item: StashItem | null }>("/search/link", {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+
+  importItemDetail: (itemId: string, item: Record<string, unknown>) =>
+    request<StashItem>(`/search/stash/${encodeURIComponent(itemId)}/import`, {
+      method: "POST",
+      body: JSON.stringify({ item }),
+    }),
+
+  draftFromStash: (account: string, itemId: string, images: string[], layout: ImageLayout) =>
+    request<Draft>(`/accounts/${encodeURIComponent(account)}/search/stash/${encodeURIComponent(itemId)}/draft`, {
+      method: "POST",
+      body: JSON.stringify({ images, layout }),
     }),
 
   /** 移出暂存，本来就不在的也算成功 */

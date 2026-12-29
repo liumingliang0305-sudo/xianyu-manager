@@ -784,3 +784,35 @@ def test_internal_value_errors_do_not_return_business_validation(client, monkeyp
     monkeypatch.setattr(client.app.state.matrix, "stats", broken)
     with pytest.raises(ValueError, match="internal parser state"):
         client.get("/api/accounts")
+
+
+def test_new_draft_web_rejection_preserves_images_and_recovers_after_reclassification(
+    client, platform
+):
+    draft = client.post(drafts_url()).json()
+    url = drafts_url(f"/{draft['id']}")
+    image = client.post(f"{url}/images", content=png()).json()["images"][0]
+    home = client.get(f"/api/accounts/{UNB}/publish/addresses").json()["addresses"][0]
+    form = {
+        "description": "宜家落地灯",
+        "price": "49",
+        "images": [image["sha"]],
+        "address": home["address"],
+    }
+    assert client.put(url, json=form).is_success
+    client.post(f"{url}/recommend")
+    choice = {"property_id": "-10000", "keys": ["126858404"]}
+    assert client.put(f"{url}/labels", json=choice).json()["category"] == "台灯"
+    api = "mtop.idle.pc.idleitem.publish"
+    platform.fail[api] = "FAIL_BIZ_PC_NOT_SUPPORT_PUBLISH_OR_EDIT::该商品暂不支持网页发布"
+    failure = client.post(f"{url}/publish").json()
+    assert failure["code"] == "web_unsupported" and "图书" not in failure["message"]
+    blocked = client.get(url).json()
+    assert blocked["web_unsupported"] and blocked["item_id"] is None
+    assert blocked["description"] == form["description"]
+    assert client.get(f"{url}/images/{image['sha']}").content.startswith(b"\xff\xd8")
+    del platform.fail[api]
+    fresh = client.post(f"{url}/recommend").json()
+    assert fresh["category"] == "落地灯"
+    assert not fresh["web_unsupported"] and fresh["error"] is None
+    assert client.post(f"{url}/publish").json()["item_id"] == "9001"

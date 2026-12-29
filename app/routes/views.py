@@ -45,6 +45,7 @@ def _draft(draft: Draft) -> dict[str, Any]:
         "properties": draft.properties(),
         "labels": draft.current_labels(),
         "unsupported": draft.unsupported(),
+        "web_unsupported": draft.web_unsupported,
         "word_hits": [asdict(hit) for hit in draft.word_hits()],
         "platform_words": draft.platform_words(),
         "address": draft.address,
