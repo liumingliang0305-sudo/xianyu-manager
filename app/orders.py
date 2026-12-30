@@ -59,7 +59,11 @@ SELECT o.account_id, o.order_id, o.side, o.item_id,
        COALESCE(NULLIF(o.title, ''), i.title, '') AS title,
        COALESCE(NULLIF(o.pic_url, ''), i.pic_url, '') AS pic_url,
        o.status, o.status_text, o.price_cent, o.quantity, o.peer_id, o.peer_nick,
-       o.created_at, o.first_seen_at, o.synced_at
+       o.created_at, o.first_seen_at, o.synced_at,
+       (SELECT CASE WHEN bool_and(s.message_id IS NOT NULL) THEN 'sent'
+                    WHEN count(*) > 0 THEN 'uncertain' END
+          FROM delivery_sends s
+         WHERE s.account_id=o.account_id AND s.order_id=o.order_id) AS delivery_status
 FROM orders o
 LEFT JOIN items i ON i.account_id = o.account_id AND i.item_id = o.item_id
 """
@@ -82,6 +86,7 @@ class OrderRecord:
     created_at: float | None
     first_seen_at: float
     synced_at: float
+    delivery_status: str | None = None  # 只指素材消息，和平台发货状态分开
 
     @classmethod
     def from_row(cls, row: Row) -> OrderRecord:

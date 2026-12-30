@@ -438,3 +438,41 @@ third_party_sources.append_constraint(
 feedback.append_constraint(
     Index("feedback_image_shas", text("(images::jsonb)"), postgresql_using="gin")
 )
+
+# 重新上架共用原商品的素材库。一次性卡密只存密文、尾号和去重用的指纹。
+delivery_materials = Table(
+    "delivery_materials",
+    metadata,
+    Column("id", BigInteger, Identity(), primary_key=True),
+    Column("user_id", BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("account_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("preview", Text, nullable=False),
+    Column("secret", Text),
+    Column("fingerprint", Text),
+    Column("sha", Text),
+    Column("width", Integer),
+    Column("height", Integer),
+    Index("delivery_item", "user_id", "account_id", "item_id"),
+    Index("delivery_code", "account_id", "fingerprint", unique=True),
+)
+
+# 先占位再发消息。没拿到回执也保留占位，不能把同一个码发给两个人。
+delivery_sends = Table(
+    "delivery_sends",
+    metadata,
+    Column("account_id", Text, primary_key=True),
+    Column("order_id", Text, primary_key=True),
+    Column("material_id", BigInteger, primary_key=True),
+    Column("code_slot", Integer),
+    Column("created_at", Double, nullable=False),
+    Column("message_id", Text),
+    Index(
+        "delivery_code_once",
+        "material_id",
+        unique=True,
+        postgresql_where=text("code_slot IS NOT NULL"),
+    ),
+    Index("delivery_order_slot", "account_id", "order_id", "code_slot", unique=True),
+)

@@ -1,4 +1,4 @@
-"""草稿、拼多多、第三方货源的图片和问题反馈的截图存在本机：data/images/<sha256>.jpg。
+"""草稿、拼多多、第三方货源、发货素材的图片和问题反馈的截图存在本机：data/images/<sha256>.jpg。
 
 传进来的图片统一转成 JPEG（按 EXIF 摆正、透明的地方铺白、长边超过 2048 缩小），文件名是转好以后的
 SHA-256，同一张图只存一份。发布时再传到闲鱼，传过的地址记在草稿里，下次发布不用再传。
@@ -124,6 +124,7 @@ def _unused(db: Database, shas: Iterable[str]) -> list[str]:
         " jsonb_path_query_array(data::jsonb, '$.**.sha') ? candidate.sha"
         " UNION ALL SELECT 1 FROM third_party_sources WHERE"
         " jsonb_path_query_array(images::jsonb, '$[*].sha') ? candidate.sha"
+        " UNION ALL SELECT 1 FROM delivery_materials WHERE sha = candidate.sha"
         " UNION ALL SELECT 1 FROM feedback WHERE (images::jsonb) ? candidate.sha"
         " UNION ALL SELECT 1 FROM feedback_uploads WHERE sha = candidate.sha)",
         (list(shas),),

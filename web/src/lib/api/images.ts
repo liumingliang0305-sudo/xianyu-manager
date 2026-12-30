@@ -1,7 +1,7 @@
 import { ApiError, authorizedFetch } from "./client"
 import { draftsPath } from "./paths"
 
-async function imageBlob(url: string): Promise<Blob> {
+export async function imageBlob(url: string): Promise<Blob> {
   let resp: Response
   try {
     resp = await authorizedFetch(url)

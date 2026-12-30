@@ -11,6 +11,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { AutoSyncButton } from "@/features/autosync/auto-sync-dialog"
 import { useAutoSyncVisit, useSyncJob } from "@/features/autosync/queries"
+import { DeliveryDialog } from "@/features/delivery/delivery-dialog"
 import { useCurrentAccount } from "@/hooks/use-account"
 import { useUrlParam } from "@/hooks/use-url-param"
 import { errorMessage, type Order, type OrderSide, type OrderStatus } from "@/lib/api"
@@ -161,7 +162,7 @@ export function OrdersPage() {
   // 最要紧的那件事：卖出的是待发货，买到的是待付款
   const urgent =
     side === "sold"
-      ? counted("to_ship") > 0 && `${counted("to_ship")} 笔待发货，要到闲鱼 App 里发货`
+      ? counted("to_ship") > 0 && `${counted("to_ship")} 笔待发货，请在闲鱼 App 确认发货`
       : counted("unpaid") > 0 && `${counted("unpaid")} 笔待付款`
   const close = () => setAction(null)
   const add = (
@@ -321,6 +322,9 @@ export function OrdersPage() {
           onClose={close}
           onChangePrice={() => setAction({ kind: "price", order: action.order })}
         />
+      )}
+      {action?.kind === "delivery" && action.order.account_id === account && (
+        <DeliveryDialog product={action.order} onClose={close} />
       )}
       {action?.kind === "price" && (
         <OrderPriceDialog account={account} order={action.order} onClose={close} />

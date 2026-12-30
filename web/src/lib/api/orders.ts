@@ -67,6 +67,7 @@ export interface Order {
   created_at: number | null
   first_seen_at: number
   synced_at: number
+  delivery_status: "sent" | "uncertain" | null
 }
 
 export interface OrderDetail {

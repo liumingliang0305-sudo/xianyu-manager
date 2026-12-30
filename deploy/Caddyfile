@@ -18,8 +18,8 @@
 		}
 	}
 
-	@images path /api/accounts/*/drafts/*/images /api/feedback/images
-	@other not path /api/accounts/*/drafts/*/images /api/feedback/images
+	@images path /api/accounts/*/drafts/*/images /api/feedback/images /api/accounts/*/items/*/delivery/images
+	@other not path /api/accounts/*/drafts/*/images /api/feedback/images /api/accounts/*/items/*/delivery/images
 	request_body @images {
 		max_size 25MB
 	}

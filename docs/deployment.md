@@ -120,6 +120,8 @@ deploy/deploy.sh huawei v0.1.0  # 部署已发布的 tag，也可以指定提交
 
 第一次装依赖从 PyPI 下载比较慢（十几分钟），之后 uv 有缓存，只下变了的包。
 
+升级到包含快捷发货的版本时，按安装步骤同步 [Caddyfile](../deploy/Caddyfile) 并重载 Caddy，让发货素材上传使用与草稿相同的图片大小限制。后台首次启动生成的 `data/delivery.key` 需单独备份。
+
 ## 访问后台
 
 浏览器打开 `https://<应用服务器的公网 IP>`。后台本身只听本机，不经过 Caddy 进不来。

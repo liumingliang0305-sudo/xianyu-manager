@@ -11,6 +11,7 @@ import { Card } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { AutoSyncButton } from "@/features/autosync/auto-sync-dialog"
 import { useAutoSyncVisit, useSyncJob, useSyncStream } from "@/features/autosync/queries"
+import { DeliveryDialog } from "@/features/delivery/delivery-dialog"
 import { useCurrentAccount } from "@/hooks/use-account"
 import { useUrlParam } from "@/hooks/use-url-param"
 import { ApiError, errorMessage, type Item } from "@/lib/api"
@@ -231,6 +232,9 @@ export function ItemsPage() {
       </Section>
 
       {opened && <ItemDetailSheet account={account} item={opened} onClose={close} />}
+      {action?.kind === "delivery" && action.item.account_id === account && (
+        <DeliveryDialog product={action.item} onClose={close} />
+      )}
       {action?.kind === "price" && (
         <PriceDialog account={account} item={action.item} onClose={close} />
       )}

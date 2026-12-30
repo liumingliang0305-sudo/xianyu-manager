@@ -11,7 +11,7 @@
 只存和人的聊天：平台的活动推广、通知号、客服机器人之类的会话（见 xianyu_core/im.py 的
 USER_SESSION_TYPES）列会话时跳过，推下来的消息也不存；以前存进来的，启动时删掉。
 
-发消息：只能在商品会话里发文本，走同一条连接，过账号的限流（发消息每分钟 10 条）和熔断；
+发消息：只能在商品会话里发文本或图片，走同一条连接，过账号的限流（发消息每分钟 10 条）和熔断；
 发出去的消息马上存库、通知页面。
 
 标已读：页面上点开有未读的会话时清掉会话的红点（mark_read），和网页版一样；不给对方发已读回执。
@@ -1209,17 +1209,26 @@ class MessageHub:
 
     # ---- 发消息 ----
 
-    async def send(self, account_id: str, cid: str, text: str) -> MessageRecord:
-        """在商品会话里发一条文本消息，存进本地库、通知页面，返回存下的这条。
+    async def send(
+        self,
+        account_id: str,
+        cid: str,
+        text: str | ChatImage,
+        *,
+        expected_peer: str | None = None,
+        expected_item: str | None = None,
+    ) -> MessageRecord:
+        """在商品会话里发一条文本或图片消息，存进本地库、通知页面，返回存下的这条。
 
         同一个账号的消息排队一条条发，发之前过限流和熔断。没等到平台的结果时抛
         ImSendUncertainError（消息可能已经发出去了），不自动重发。
         """
-        text = text.strip()
-        if not text:
-            raise InvalidInput("消息不能是空的")
-        if len(text) > MAX_TEXT:
-            raise InvalidInput(f"一条消息最多 {MAX_TEXT} 个字，现在有 {len(text)} 个")
+        if isinstance(text, str):
+            text = text.strip()
+            if not text:
+                raise InvalidInput("消息不能是空的")
+            if len(text) > MAX_TEXT:
+                raise InvalidInput(f"一条消息最多 {MAX_TEXT} 个字，现在有 {len(text)} 个")
         conversation = self.store.conversation(account_id, cid)
         if conversation is None:
             raise InvalidInput(f"本地没有会话 {cid}")
@@ -1231,7 +1240,20 @@ class MessageHub:
             if guard:
                 await guard.acquire(account_id, SEND_API)
             conn = self._online(account_id)  # 排队、等限流的时候可能断了
-            message = await conn.send_text(cid, text, me=account_id, peer=conversation.peer_id)
+            if expected_peer is not None:
+                current = self.store.conversation(account_id, cid)
+                if (
+                    current is None
+                    or current.peer_id != expected_peer
+                    or current.item_id != expected_item
+                    or current.biz_type != "1"
+                    or conversation.peer_id != expected_peer
+                ):
+                    raise InvalidInput("会话与订单不符，请刷新后核对买家和商品")
+            if isinstance(text, ChatImage):
+                message = await conn.send_image(cid, text, me=account_id, peer=conversation.peer_id)
+            else:
+                message = await conn.send_text(cid, text, me=account_id, peer=conversation.peer_id)
         log.info("账号 %s 在会话 %s 发了一条消息 %s", account_id, cid, message.message_id)
         # 实测平台不会把这条推回发它的连接，所以用响应存库；万一推回来了，按消息 ID 去重只存一次
         await self._on_event(account_id, message)

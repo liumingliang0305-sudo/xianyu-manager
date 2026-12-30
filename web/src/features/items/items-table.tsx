@@ -5,6 +5,7 @@ import {
   ExternalLinkIcon,
   EyeIcon,
   Loader2Icon,
+  PackageOpenIcon,
   PencilIcon,
   SquarePenIcon,
   Trash2Icon,
@@ -38,6 +39,7 @@ import { ItemThumb, StateBadge } from "./item-bits"
 /** edit 是去编辑页，relist 是照原样直接发一个新商品，relist-edit 是抄成草稿去发布页改好了再发，别的在商品页上弹窗 */
 export type ItemActionKind =
   | "detail"
+  | "delivery"
   | "price"
   | "edit"
   | "downshelf"
@@ -127,6 +129,10 @@ function ItemMenu({ item, onAction }: { item: Item; onAction: OnAction }) {
         <DropdownMenuItem onSelect={() => onAction("detail", item)}>
           <EyeIcon />
           查看详情
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => onAction("delivery", item)}>
+          <PackageOpenIcon />
+          发货素材
         </DropdownMenuItem>
         <DropdownMenuItem asChild>
           <a href={itemUrl(item.item_id)} target="_blank" rel="noreferrer">

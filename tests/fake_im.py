@@ -375,10 +375,11 @@ class FakeIm:
         created = self.send_base_ms + self.sends * 1000
         inner = json.loads(base64.b64decode(model["content"]["custom"]["data"]))
         me = receivers["actualReceivers"][1].removesuffix("@goofish")
+        summary = "[图片]" if inner["contentType"] == 2 else inner["text"]["text"]
         echo = chat_message(
             cid=model["cid"].removesuffix("@goofish"),
             sender=me,
-            text=inner["text"]["text"],
+            text=summary,
             message_id=message_id,
             sent_ms=created,
         )
@@ -390,7 +391,7 @@ class FakeIm:
             "createAt": created,
             "receiverCount": 2,
             "unreadCount": 1,
-            "extension": {"senderUserId": me, "reminderContent": inner["text"]["text"]},
+            "extension": {"senderUserId": me, "reminderContent": summary},
         }
         sock.respond(frame, 200, body)
         if self.send_echo == "after":

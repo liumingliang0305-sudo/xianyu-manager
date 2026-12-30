@@ -167,8 +167,9 @@ XYM_GITHUB_REPO=liumingliang0305-sudo/xianyu-manager
 | `data/accounts/<unb>.json` | 闲鱼账号的加密凭证（cookie），权限 0600。**等同于账号密码，不要外传** |
 | `data/accounts/<unb>.im.json` | 即时消息用的设备 ID，第一次连的时候生成，之后一直用同一个，不要删 |
 | `data/accounts/<unb>.im.lock` | 文件锁，保证一个账号只有一个 `xym serve` 在连，进程退出时系统自动放开 |
-| `data/images/<sha256>.jpg` | 发布草稿、拼多多和第三方货源的图片、问题反馈的截图（统一转成 JPEG，同一张图只存一份），都不用了才删 |
+| `data/images/<sha256>.jpg` | 发布草稿、拼多多和第三方货源的图片、发货素材、问题反馈的截图（统一转成 JPEG，同一张图只存一份），都不用了才删 |
 | `data/auth.key` | 管理后台访问令牌的签名密钥，第一次启动时生成，见[用户和登录](auth.md#鉴权) |
+| `data/delivery.key` | 发货卡密的加密密钥，首次启动自动生成，权限 0600。请和数据库分开备份，丢失后旧库存无法解密或去重 |
 | `data/totp.key` | 独立加密数据库里验证器密钥的文件，权限 0600，和数据库备份分开保存 |
 | `data/guard.json` | 每个账号的风控熔断状态，见 [guard.md](guard.md) |
 | `data/amap.key` | 高德 key（可选） |

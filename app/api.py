@@ -100,6 +100,7 @@ from app.auth import (
     TotpRequiredError,
 )
 from app.autosync import ITEMS, AutoSync
+from app.delivery import Delivery
 from app.drafts import DraftNotFoundError, DraftService
 from app.feedback import (
     AlreadyPushedError,
@@ -128,6 +129,7 @@ from app.prompt_templates import (
 from app.routes import accounts as accounts_routes
 from app.routes import agent as agent_routes
 from app.routes import auth as auth_routes
+from app.routes import delivery as delivery_routes
 from app.routes import drafts as drafts_routes
 from app.routes import feedback as feedback_routes
 from app.routes import items as items_routes
@@ -405,6 +407,14 @@ def create_app(
             **(im_options or {}),
         )
         app.state.messages = hub
+        app.state.delivery = Delivery(
+            conn,
+            images,
+            auth.load_key(key_path.with_name("delivery.key")),
+            accounts,
+            app.state.orders,
+            hub,
+        )
         if messages:
             await hub.start()
         if auto_sync:
@@ -474,6 +484,7 @@ def create_app(
     app.include_router(templates_routes.router)
     app.include_router(feedback_routes.router)
     app.include_router(agent_routes.router)
+    app.include_router(delivery_routes.router)
     app.include_router(drafts_routes.router)
     app.include_router(orders_routes.router)
     app.include_router(messages_routes.router)

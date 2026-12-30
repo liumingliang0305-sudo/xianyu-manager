@@ -22,7 +22,7 @@ import { dateTime, orderUrl, yuan } from "@/lib/format"
 
 import { OrderStatusBadge } from "./order-bits"
 
-export type OrderActionKind = "detail" | "price" | "remove"
+export type OrderActionKind = "detail" | "price" | "remove" | "delivery"
 
 type OnAction = (kind: OrderActionKind, order: Order) => void
 
@@ -37,6 +37,19 @@ function peer(order: Order): string {
 /** 只有卖出的、待付款的订单能改价 */
 function canChangePrice(order: Order): boolean {
   return order.side === "sold" && order.status === "unpaid"
+}
+
+function DeliveryButton({ order, onAction }: { order: Order; onAction: OnAction }) {
+  if (order.side !== "sold" || order.status !== "to_ship" || !order.item_id) return null
+  return (
+    <Button
+      size="sm"
+      variant={order.delivery_status ? "outline" : "default"}
+      onClick={() => onAction("delivery", order)}
+    >
+      {order.delivery_status === "uncertain" ? "待核对" : order.delivery_status ? "已发素材" : "快捷发货"}
+    </Button>
+  )
 }
 
 function OrderMenu({ order, onAction }: { order: Order; onAction: OnAction }) {
@@ -152,6 +165,7 @@ export function OrdersTable({
                           改价
                         </Button>
                       )}
+                      <DeliveryButton order={order} onAction={onAction} />
                       <OrderMenu order={order} onAction={onAction} />
                     </div>
                   </TableCell>
@@ -186,6 +200,7 @@ export function OrdersTable({
                 </div>
               </div>
             </button>
+            <DeliveryButton order={order} onAction={onAction} />
             <OrderMenu order={order} onAction={onAction} />
           </li>
         ))}

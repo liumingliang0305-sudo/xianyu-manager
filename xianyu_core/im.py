@@ -8,7 +8,7 @@
 - `ImClient`：一个账号长期在线，断了自动重连，每次连接都重新取 accessToken（网页版也是这样）；
 - 聊天消息解析成 `ChatMessage`，会话列表解析成 `Conversation`；哪些会话是和人的聊天见
   `USER_SESSION_TYPES`；
-- 发文本消息：`ImConnection.send_text()`，格式照网页版；
+- 发文本或图片消息：`ImConnection.send_text()`、`send_image()`，格式照网页版；
 - 交易卡片（"[我已付款，等待你发货]"之类）里的订单号和当前账号的角色解析进 `ChatMessage.order_id`、
   `order_role`，见 `_order_ref`；
 - 对方读没读自己发的消息：每条消息带平台的 unreadCount（`ChatMessage.unread_count`，0 是读了），
@@ -773,13 +773,25 @@ class ImConnection:
         - 服务端拒绝（不是 200，或者没给消息 ID 但说了原因）：抛 ImError，带上能看懂的原因；
         - 请求发出去了但没等到结果：抛 ImSendUncertainError，消息可能已经发出去了，不要自动重发。
         """
+        return await self._send_chat(
+            cid, {"contentType": 1, "text": {"text": text}}, text, me, peer
+        )
+
+    async def send_image(self, cid: str, image: ChatImage, *, me: str, peer: str) -> ChatMessage:
+        """发一张已上传到闲鱼的图片，内层格式与收到的图片消息一致。"""
+        pic = {"url": image.url, "width": image.width, "height": image.height, "type": 0}
+        return await self._send_chat(
+            cid, {"contentType": 2, "image": {"pics": [pic]}}, "[图片]", me, peer
+        )
+
+    async def _send_chat(
+        self, cid: str, payload: dict[str, Any], summary: str, me: str, peer: str
+    ) -> ChatMessage:
         if self.close_reason:
             raise ImError(f"即时消息连接断了，消息没有发出去：{self.close_reason}")
-        inner = json.dumps(
-            {"contentType": 1, "text": {"text": text}}, ensure_ascii=False, separators=(",", ":")
-        )
+        inner = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         data = base64.b64encode(inner.encode()).decode()
-        content = {"contentType": 101, "custom": {"type": 1, "data": data}}
+        content = {"contentType": 101, "custom": {"type": payload["contentType"], "data": data}}
         model = {
             "uuid": new_uuid(),
             "cid": f"{cid}@goofish",
@@ -822,7 +834,7 @@ class ImConnection:
                     if isinstance(created, int | float)
                     else int(time.time() * 1000),
                     "sender": {"uid": f"{me}@goofish"},
-                    "content": {**content, "custom": {**content["custom"], "summary": text}},
+                    "content": {**content, "custom": {**content["custom"], "summary": summary}},
                     "extension": extension if isinstance(extension, dict) else {},
                     "receiverCount": body.get("receiverCount"),
                     "unreadCount": body.get("unreadCount"),
